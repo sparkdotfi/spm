@@ -220,3 +220,19 @@ Rewriting only what the project actually reaches would cut this to the packages 
 ### F15. Canonical names need the GitHub API
 
 The GitHub API isn't reachable from the environment these runs used, so renamed repositories keep the name their parent recorded: `makerdao/dss-test` rather than `sky-ecosystem/dss-test`, and `marsfoundation/*` rather than `sparkdotfi/*`. The same repository can then appear under two names in one graph. With API access, which needs a token for rate limits, names are canonicalised.
+
+### After the decisions: rewrite only what direct dependencies reach, every import relative
+
+Re-run with `research/acceptance.sh` and forge v1.10.1. The store was warm (pristine trees and views from earlier runs); per-file resolutions started cold.
+
+| | spark-deployments | diamond-pau | spark-spells (Pendle re-pinned) |
+|---|---|---|---|
+| Packages locked (before → after) | 43 → **18** | 61 → **46** | 73 → **53** |
+| Direct dependencies | 6 | 20 | 22 |
+| Project imports rewritten (all relative) | 68 in 7 files | 248 in 94 files | 249 in 27 files |
+| `migrate` | 37s | 260s | 246s |
+| `spm check` | ok | ok | ok, warns about the recorded unreleased `xchain-helpers` commit |
+| `forge build` | **success**, 17/17 contracts byte-identical to the original | the 1 predicted error (F10) | the 2 predicted errors (F10) |
+| Clean `spm install` from an empty store | 7,750 files byte-identical | — | — |
+
+`diamond-pau` now has 20 direct dependencies, against 9 under the earlier migration. Its project imports reach more packages directly, and each becomes an explicit direct dependency.

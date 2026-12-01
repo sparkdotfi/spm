@@ -76,7 +76,7 @@ project/
 
 Rules for user code, all enforced by `spm check` (§9):
 
-1. Every import is either relative (`./`, `../`) or starts with `lib/`. Both forms produce the same source unit name, `lib/...`.
+1. Every import is relative (`./`, `../`), including imports of the project's own files. A non-relative import depends on the compiler's base path (a `lib/...` or `src/...` import resolves only when the base path is the project root), which breaks portability. `migrate` and `update` always write relative imports, and `spm check` rejects any other kind.
 2. No remappings anywhere: none in `foundry.toml`, no `remappings.txt`, and `auto_detect_remappings = false`.
    The flag must stay: forge would otherwise invent remappings from what it finds in `lib/`.
    `lib/` stays in forge's `libs` so forge keeps treating it as third-party code (coverage, warnings, lint).
@@ -153,7 +153,7 @@ The tool must make this easy to act on:
 
 ## 7. Rewriting
 
-Rewriting happens when a package is installed. It applies to every **non-test file** of the package.
+Rewriting happens when a package is installed. It applies to every **non-test file of each direct dependency** (the only packages project code may import, §4 rule 4), and to **every file those reach**, in any package and whether or not it looks like a test file. Files nothing reaches are installed untouched, and nothing is fetched for their imports. So every import a user may write is already resolved, and the lockfile depends only on `spm.toml`. Per-file resolutions don't depend on the project, so they are cached per package in the store (`meta/resolutions/`).
 
 Excluded files:
 - files under the package's configured `test`/`script` folders (default `test/`, `script/`)
@@ -262,10 +262,12 @@ Decided after the draft's acceptance runs (findings F13–F15):
 - **Repository names:** as claimed, merged by commit (§3).
 - **Changing a pin:** `spm update` rewrites the project's import paths (§10).
 
+- **How much to rewrite:** only what direct dependencies reach (§7). Locked packages: `spark-deployments` 43 → 18, `diamond-pau` 61 → 46, `spark-spells` 73 → 53.
+- **Imports:** all relative, everywhere (§4).
+
 Still open:
 
-1. **How much to rewrite.** Today: every non-test file of every package. That locks 43 packages for `spark-deployments`, of which its build uses 5 (F13). Proposed: every non-test file of each **direct** dependency, and only the files those reach in dependencies of dependencies. Because project code may only import direct dependencies (§4 rule 4), every import a user can write is already resolved. That means no sync step, and the lockfile still changes only when `spm.toml` does. Measured: `spark-deployments` 43 → 18 packages (22 → 4 npm), `diamond-pau` 61 → 46, `spark-spells` 73 → 54 (`research/repo-survey/reach_from_direct.py`).
-2. **Speed:** cold migrations take 6–8 minutes, dominated by building nested resolution views. Mounting only what forge's resolution needs, or caching per-package resolution tables across projects (they don't depend on the project), should cut this substantially.
+1. **Speed:** cold migrations take 6–8 minutes, dominated by building nested resolution views. Mounting only what forge's resolution needs, or caching per-package resolution tables across projects (they don't depend on the project), should cut this substantially.
 
 **Smaller open item:** bytecode equivalence verified for `spark-deployments` (identical) and `diamond-pau` (explained difference); `spark-spells` awaits the upstream bump.
 
