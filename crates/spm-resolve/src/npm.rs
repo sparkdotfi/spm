@@ -11,6 +11,8 @@ pub struct Npm {
     packuments: HashMap<String, Option<Packument>>,
     selected: HashMap<(String, String), Option<String>>,
     workspaces: HashMap<PackageId, BTreeMap<String, String>>,
+    /// (declared deps, import prefix) -> (provider name, range, via) or nothing.
+    phantom_memo: HashMap<(String, String), Option<(String, String, String)>>,
 }
 
 /// Dependencies declared in a package.json: name -> range. Non-registry specs are skipped.
@@ -116,7 +118,17 @@ impl Npm {
         {
             return Ok(Some((t, None)));
         }
-        // Phantom: breadth-first through declared dependencies' own dependencies (depth 3).
+        // Phantom: breadth-first through what declared dependencies bring along (their
+        // dependencies and peerDependencies, as installed by npm), reading registry metadata only;
+        // just the package that provides the import is downloaded. Depth 3. Results are memoised
+        // per (declared set, package name), since many imports of one package fail the same way.
+        let key = (format!("{deps:?}"), prefix.to_string());
+        if let Some(found) = self.phantom_memo.get(&key).cloned() {
+            return match found {
+                Some((name, range, via)) => Ok(self.npm_target(store, &name, &range, rest)?.map(|t| (t, Some(via)))),
+                None => Ok(None),
+            };
+        }
         let mut frontier: VecDeque<(String, String, usize)> = deps.into_iter().map(|(n, r)| (n, r, 0)).collect();
         let mut seen = std::collections::BTreeSet::new();
         while let Some((name, range, depth)) = frontier.pop_front() {
@@ -124,15 +136,18 @@ impl Npm {
                 continue;
             }
             let Some(version) = self.try_select(&name, &range) else { continue };
-            let Ok((dir, _)) = store.pristine(&PackageId::npm(&name, &version)) else { continue };
-            let sub = declared(&dir.join("package.json"));
-            if let Some(r2) = sub.get(prefix).cloned()
-                && let Some(t) = self.npm_target(store, prefix, &r2, rest)?
-            {
-                return Ok(Some((t, Some(format!("npm/{name}@{version}")))));
+            let sub = match self.packuments.get(&name).and_then(|p| p.as_ref()) {
+                Some(p) => p.deps(&version),
+                None => continue,
+            };
+            if let Some(r2) = sub.get(prefix).cloned() {
+                let via = format!("npm/{name}@{version}");
+                self.phantom_memo.insert(key, Some((prefix.to_string(), r2.clone(), via.clone())));
+                return Ok(self.npm_target(store, prefix, &r2, rest)?.map(|t| (t, Some(via))));
             }
             frontier.extend(sub.into_iter().map(|(n, r)| (n, r, depth + 1)));
         }
+        self.phantom_memo.insert(key, None);
         Ok(None)
     }
 

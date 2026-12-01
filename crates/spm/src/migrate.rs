@@ -68,13 +68,14 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
         let id = same_commit(&needed, m.id.clone());
         needed.entry(id).or_insert_with(|| m.path.rsplit('/').next().unwrap().to_string());
     }
+    let mut project = spm_resolve::ProjectResolver::default();
     for dir in crate::imports::project_dirs(root) {
         for file in spm_resolve::solidity_files(&root.join(&dir)) {
             let file = format!("{dir}/{file}");
             let src = std::fs::read_to_string(root.join(&file))?;
             let Ok(imports) = spm_rewrite::find_imports(&src) else { continue };
             for imp in imports {
-                let Some(abs) = spm_resolve::resolve_in_project(root, &file, &imp.path) else {
+                let Some(abs) = project.resolve(root, &file, &imp.path) else {
                     unresolved.push(format!("{file}: \"{}\"", imp.path));
                     continue;
                 };

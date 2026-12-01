@@ -265,9 +265,7 @@ Decided after the draft's acceptance runs (findings F13–F15):
 - **How much to rewrite:** only what direct dependencies reach (§7). Locked packages: `spark-deployments` 43 → 18, `diamond-pau` 61 → 46, `spark-spells` 73 → 53.
 - **Imports:** all relative, everywhere (§4).
 
-Still open:
-
-1. **Speed:** cold migrations take 6–8 minutes, dominated by building nested resolution views. Mounting only what forge's resolution needs, or caching per-package resolution tables across projects (they don't depend on the project), should cut this substantially.
+- **Speed of a first migration:** fixed (findings F16). `migrate` resolves in place from the project's own submodule checkouts.
 
 **Smaller open item:** bytecode equivalence verified for `spark-deployments` (identical) and `diamond-pau` (explained difference); `spark-spells` awaits the upstream bump.
 

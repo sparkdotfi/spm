@@ -19,7 +19,16 @@ pub struct Packument {
 impl Packument {
     pub fn fetch(name: &str) -> Result<Self> {
         let enc = name.replacen('/', "%2f", 1);
-        let body = crate::http_get(&format!("{REGISTRY}/{enc}")).with_context(|| format!("fetching npm package {name}"))?;
+        // npm's abbreviated install metadata: versions, dist and dependencies, much smaller.
+        let body = crate::run(std::process::Command::new("curl").args([
+            "-sSfL",
+            "--retry",
+            "3",
+            "-H",
+            "Accept: application/vnd.npm.install-v1+json",
+            &format!("{REGISTRY}/{enc}"),
+        ]))
+        .with_context(|| format!("fetching npm package {name}"))?;
         Ok(Self { name: name.to_string(), json: serde_json::from_slice(&body)? })
     }
 
@@ -43,6 +52,23 @@ impl Packument {
             .max_satisfying(&versions)
             .map(|v| v.to_string())
             .with_context(|| format!("no version of {} satisfies `{r}`", self.name))
+    }
+
+    /// What an installed copy of `version` brings along: its `dependencies` and
+    /// `peerDependencies` (never `devDependencies`, which npm doesn't install for dependencies).
+    pub fn deps(&self, version: &str) -> std::collections::BTreeMap<String, String> {
+        let v = &self.json["versions"][version];
+        let mut out = std::collections::BTreeMap::new();
+        for section in ["dependencies", "peerDependencies"] {
+            if let Some(m) = v.get(section).and_then(|m| m.as_object()) {
+                for (k, r) in m {
+                    if let Some(r) = r.as_str() {
+                        out.insert(k.clone(), r.to_string());
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// (tarball URL, integrity string) for an exact version.

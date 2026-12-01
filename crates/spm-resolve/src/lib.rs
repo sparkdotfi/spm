@@ -432,7 +432,13 @@ pub fn solidity_files(dir: &Path) -> Vec<String> {
 }
 
 /// Project-level resolution for `spm migrate`: forge's resolution of the *project's* imports in
-/// its current (submodule-based) checkout.
-pub fn resolve_in_project(root: &Path, file: &str, imp: &str) -> Option<PathBuf> {
-    forge::Forge::default().resolve(root, file, imp)
+/// its current (submodule-based) checkout. Keep one instance: forge's config (and its remapping
+/// discovery over every submodule) is loaded once per build root.
+#[derive(Default)]
+pub struct ProjectResolver(forge::Forge);
+
+impl ProjectResolver {
+    pub fn resolve(&mut self, root: &Path, file: &str, imp: &str) -> Option<PathBuf> {
+        self.0.resolve(root, file, imp)
+    }
 }

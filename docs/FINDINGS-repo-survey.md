@@ -236,3 +236,21 @@ Re-run with `research/acceptance.sh` and forge v1.10.1. The store was warm (pris
 | Clean `spm install` from an empty store | 7,750 files byte-identical | — | — |
 
 `diamond-pau` now has 20 direct dependencies, against 9 under the earlier migration. Its project imports reach more packages directly, and each becomes an explicit direct dependency.
+
+### F16. First-migration speed
+
+Cold `spm migrate`, empty store, timed per phase:
+
+| | Before | After | Lockfile |
+|---|---|---|---|
+| spark-deployments | 86s | **13s** | identical |
+| diamond-pau | 330s | **21s** | identical (and identical import edits) |
+| spark-spells | 324s | **40s** | identical; npm downloads 1.7 GB → 115 MB |
+
+What it took:
+1. **Resolve in place.** Every submodule checkout of the migrating project, at any depth, is registered as a local source. Pristine trees come from its git objects, so nothing is downloaded. A checkout at its pinned commit with nothing modified, untracked or ignored, recursively, is used as the package's resolution view in place. Here all 175–308 checkouts qualified, so no views were built.
+2. **A bug: forge's config was reloaded for every project import.** That meant forge's remapping discovery over every submodule ran about 250 times in `diamond-pau`, around 225s of its 330s. It now runs once.
+3. **Undeclared-dependency search.** It followed devDependencies of dependencies (which npm never installs) and downloaded whole tarballs to read their `package.json`. It now reads npm's abbreviated registry metadata, follows only `dependencies` and `peerDependencies`, downloads only the package that provides the import, and memoises failures.
+4. **Network work in parallel.** The commit-rule history fetches run one thread per repository, and direct GitHub refs resolve in parallel.
+
+What's left is mostly forge's own remapping discovery on the project (3–4s), plus the commit-rule history fetches.
