@@ -240,16 +240,18 @@ The hash is always computed over the **extracted tree**, never over the archive 
 
 ## 11. Crates
 
-| Crate | Responsibility |
-|---|---|
-| `spm-core` | package IDs, tree hashing, manifest and lockfile types |
-| `spm-source` | GitHub and npm adapters: resolving refs, fork-network checks, downloading archives |
-| `spm-resolve` | resolution tables via `foundry-compilers` |
-| `spm-rewrite` | finding imports with `solar`, computing relative paths, byte-span edits |
-| `spm-store` | the global store, materialising `lib/` |
-| `spm` | thin CLI |
+| Crate | Responsibility | Depends on |
+|---|---|---|
+| `spm-core` | package IDs, tree hash, `spm.toml` / `spm.lock` formats | — |
+| `spm-rewrite` | finding import paths in Solidity, relative paths, byte-span edits | — |
+| `spm-source` | git (the user's own credentials) and npm registry access | core |
+| `spm-store` | the store (`$SPM_HOME`, default `~/.spm`): pristine trees, resolution views, local sources, per-package caches | core, source |
+| `spm-install` | materialising `lib/` from `spm.lock`, verifying tree hashes | core, rewrite, store |
+| `spm-resolve` | forge v1.10.1's resolution (in an isolated worker process), npm fallback, the lockfile closure | core, rewrite, source, store, install |
+| `spm` | the library API: `add`, `remove`, `update`, `install`, `check`, `migrate`, returning reports; `project` holds everything about the project's own imports | all of the above |
+| `spm-cli` | the `spm` binary: argument parsing and printing only | spm |
 
-Each crate is usable on its own, so integrating with forge means wiring, not porting.
+Each crate is usable on its own. forge would call the `spm` library directly, so integrating means wiring, not porting.
 
 ## 12. Open questions
 

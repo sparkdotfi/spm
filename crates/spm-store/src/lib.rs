@@ -1,13 +1,15 @@
-//! The local store (`$SPM_HOME`, default `~/.spm`):
+//! The spm store (`$SPM_HOME`, default `~/.spm`):
 //!
 //! - `git/`: bare repositories (see [`crate::git`]);
 //! - `pristine/<package dir>/`: unmodified upstream trees, verified by tree hash;
 //! - `meta/<package dir>.json`: cached facts about a package (its submodule mounts);
+//! - `meta/<kind>/<package dir>.json`: other per-package caches (see [`Store::read_meta`]), e.g.
+//!   the resolver's per-file resolutions;
 //! - `views/<package dir>/`: a package as its own authors build it: the pristine tree with every
 //!   submodule mounted at its pinned commit, recursively. Used only to run forge's resolution on
 //!   the package; files are hard links into `pristine/`, never modified.
 
-use crate::git::{Reachability, RemoteRefs, Repo};
+use spm_source::git::{Reachability, RemoteRefs, Repo};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use spm_core::PackageId;
@@ -49,7 +51,7 @@ impl Store {
         let root = match std::env::var_os("SPM_HOME") {
             Some(p) => PathBuf::from(p),
             None => {
-                let home = crate::user_home();
+                let home = spm_source::user_home();
                 anyhow::ensure!(!home.is_empty(), "HOME not set");
                 PathBuf::from(home).join(".spm")
             }
@@ -97,6 +99,25 @@ impl Store {
         self.local.lock().unwrap().get(commit).cloned()
     }
 
+    /// Read a per-package cache entry (`meta/<kind>/<package dir>.json`); `None` if absent or
+    /// unreadable (caches are always safe to drop).
+    pub fn read_meta<T: serde::de::DeserializeOwned>(&self, kind: &str, id: &PackageId) -> Option<T> {
+        let s = std::fs::read_to_string(self.meta_path(kind, id)).ok()?;
+        serde_json::from_str(&s).ok()
+    }
+
+    /// Write a per-package cache entry (`meta/<kind>/<package dir>.json`).
+    pub fn write_meta<T: Serialize>(&self, kind: &str, id: &PackageId, value: &T) -> Result<()> {
+        let path = self.meta_path(kind, id);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, serde_json::to_string(value)?)?;
+        Ok(())
+    }
+
+    fn meta_path(&self, kind: &str, id: &PackageId) -> PathBuf {
+        self.root.join("meta").join(kind).join(format!("{}.json", id.dir()))
+    }
+
     pub fn pristine_dir(&self, id: &PackageId) -> PathBuf {
         self.root.join("pristine").join(id.dir())
     }
@@ -114,13 +135,13 @@ impl Store {
         let mut integrity = None;
         match id {
             PackageId::Github { org, repo, commit } => match self.local_for(id) {
-                Some(l) => crate::git::archive_in(&l.dir, commit, &tmp)?,
+                Some(l) => spm_source::git::archive_in(&l.dir, commit, &tmp)?,
                 None => self.repo(org, repo)?.extract(commit, &tmp)?,
             },
             PackageId::Npm { name, version } => {
-                let p = crate::npm::Packument::fetch(name)?;
+                let p = spm_source::npm::Packument::fetch(name)?;
                 let (url, integ) = p.dist(version)?;
-                crate::npm::fetch_tarball(&url, &integ, &tmp)?;
+                spm_source::npm::fetch_tarball(&url, &integ, &tmp)?;
                 std::fs::create_dir_all(integrity_file.parent().unwrap())?;
                 std::fs::write(&integrity_file, &integ)?;
                 integrity = Some(integ);
@@ -147,7 +168,7 @@ impl Store {
         }
         let mut meta = Meta::default();
         let links = match self.local_for(id) {
-            Some(l) => crate::git::gitlinks_in(&l.dir, commit)?,
+            Some(l) => spm_source::git::gitlinks_in(&l.dir, commit)?,
             None => self.repo(org, repo)?.gitlinks(commit)?,
         };
         for l in links {
@@ -155,7 +176,7 @@ impl Store {
                 meta.skipped.push(format!("{} (no .gitmodules entry)", l.path));
                 continue;
             };
-            match crate::github::parse_url(url, Some((org, repo))) {
+            match spm_source::github::parse_url(url, Some((org, repo))) {
                 Ok((o, r)) => {
                     meta.mounts.push(Mount { path: l.path.clone(), id: PackageId::github(&o, &r, &l.commit) });
                 }

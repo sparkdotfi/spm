@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use spm_core::{LIB_DIR, LockedPackage, Lockfile};
-use spm_source::Store;
+use spm_store::Store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -16,7 +16,7 @@ pub fn materialize(store: &Store, p: &LockedPackage, dest: &Path) -> Result<()> 
     if got != p.pristine {
         bail!("{}: pristine tree hash {got} does not match lockfile {}", p.id, p.pristine);
     }
-    spm_source::store::copy_tree(&pristine, dest)?;
+    spm_store::copy_tree(&pristine, dest)?;
     let own_dir = format!("{LIB_DIR}/{}", p.id.dir());
     for (file, imports) in &p.imports {
         let path = dest.join(file);

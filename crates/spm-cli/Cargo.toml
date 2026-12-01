@@ -1,0 +1,27 @@
+[package]
+name = "spm-cli"
+description = "The spm command-line interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "spm"
+path = "src/main.rs"
+
+[dependencies]
+spm.workspace = true
+spm-core.workspace = true
+spm-resolve.workspace = true
+spm-source.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+flate2.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile = "3"

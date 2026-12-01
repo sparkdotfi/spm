@@ -1,13 +1,11 @@
 //! Fetching packages: GitHub repositories through the user's own `git` (so private repositories
-//! work with their credentials or SSH setup), npm packages from the public registry, and the
-//! local store that holds pristine trees and resolution views.
+//! work with their credentials or SSH setup), and npm packages from the registry. Where fetched
+//! packages are kept is `spm-store`'s job.
 
 pub mod git;
 pub mod github;
 pub mod npm;
-pub mod store;
 
-pub use store::Store;
 
 use anyhow::{Context, Result, bail};
 use std::process::Command;

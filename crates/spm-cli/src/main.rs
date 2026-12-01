@@ -1,14 +1,10 @@
-//! `spm`: a Solidity package manager without remappings or git submodules.
-
-mod check;
-mod imports;
-mod migrate;
+//! `spm`: a Solidity package manager without remappings or git submodules. Command-line front end
+//! over the `spm` library: parses arguments, calls the library, prints its reports.
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use spm_core::{DepSpec, Lockfile, Manifest, PackageId};
-use spm_resolve::Resolver;
-use spm_source::Store;
+use spm::{LockOutcome, Store};
+use spm_core::{DepSpec, Lockfile, PackageId};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -102,35 +98,23 @@ fn run() -> Result<()> {
                 spec.version = version;
             }
             let key = name.unwrap_or(key);
-            let mut manifest = Manifest::load_or_default(&root)?;
-            if manifest.dependencies.contains_key(&key) {
-                bail!("`{key}` is already a dependency; remove it first or pass --name");
-            }
-            spec.validate(&key)?;
-            manifest.dependencies.insert(key.clone(), spec);
-            relock_and_install(&store, &root, &manifest, false)?;
-            manifest.save(&root)?;
-            let lock = Lockfile::load(&root)?.unwrap();
-            println!("added {key} = {}", lock.direct[&key].package);
-            print_duplicates(&lock);
+            let outcome = spm::add(&store, &root, &key, spec)?;
+            print_retarget(&outcome);
+            println!("added {key} = {}", outcome.lock.direct[&key].package);
+            print_duplicates(&outcome.lock);
         }
         Cmd::Remove { name } => {
-            let mut manifest = Manifest::load(&root)?;
-            if manifest.dependencies.remove(&name).is_none() {
-                bail!("`{name}` is not a dependency");
-            }
-            relock_and_install(&store, &root, &manifest, false)?;
-            manifest.save(&root)?;
+            let outcome = spm::remove(&store, &root, &name)?;
+            print_retarget(&outcome);
             println!("removed {name}");
         }
         Cmd::Update => {
-            let manifest = Manifest::load(&root)?;
-            relock_and_install(&store, &root, &manifest, true)?;
-            print_duplicates(&Lockfile::load(&root)?.unwrap());
+            let outcome = spm::update(&store, &root)?;
+            print_retarget(&outcome);
+            print_duplicates(&outcome.lock);
         }
         Cmd::Install => {
-            let lock = Lockfile::load(&root)?.context("no spm.lock; run `spm add` or `spm migrate` first")?;
-            let r = spm_resolve::install::install(&store, &root, &lock, true)?;
+            let (lock, r) = spm::install(&store, &root)?;
             println!("installed {} package(s), removed {}, {} up to date", r.installed.len(), r.removed.len(), lock.packages.len() - r.installed.len());
         }
         Cmd::Tree { duplicates } => {
@@ -149,45 +133,52 @@ fn run() -> Result<()> {
             why(&lock, &package);
         }
         Cmd::Check { deep } => {
-            let problems = check::check(&store, &root, deep)?;
-            if problems > 0 {
-                bail!("{problems} problem(s) found");
+            let r = spm::check(&store, &root, deep)?;
+            for w in &r.warnings {
+                println!("warning: {w}");
+            }
+            for p in &r.problems {
+                println!("problem: {p}");
+            }
+            if !r.ok() {
+                bail!("{} problem(s) found", r.problems.len());
             }
             println!("ok");
         }
-        Cmd::Migrate { apply } => migrate::migrate(&store, &root, apply)?,
+        Cmd::Migrate { apply } => {
+            let r = spm::migrate(&store, &root, apply)?;
+            println!("using {} local submodule checkout(s), {} clean enough to resolve in place", r.local_sources, r.resolved_in_place);
+            print_retarget(&r.outcome);
+            println!("\nwrote spm.toml ({} direct dependencies) and spm.lock ({} packages)", r.direct_dependencies, r.outcome.lock.packages.len());
+            for id in &r.promoted {
+                println!("note: project imports reach {id}, which was a nested submodule; it is now a direct dependency");
+            }
+            if !r.unresolved.is_empty() {
+                println!("warning: {} project import(s) did not resolve in the current checkout:", r.unresolved.len());
+                for u in &r.unresolved {
+                    println!("  {u}");
+                }
+            }
+            match r.applied {
+                Some(files) => println!("rewrote {} import(s) in {files} file(s) (listed in spm-migrate.json)", r.edits.len()),
+                None => println!("{} project import(s) must change; they are listed in spm-migrate.json (rerun with --apply to rewrite them)", r.edits.len()),
+            }
+            println!(
+                "\nto finish:\n  1. remove the git submodules (`git rm` each, delete .gitmodules) and add `lib/` to .gitignore\n  2. in foundry.toml: delete `remappings`, add `auto_detect_remappings = false`; delete remappings.txt\n  3. run `spm check` and `forge build`"
+            );
+            print_duplicates(&r.outcome.lock);
+        }
     }
     Ok(())
 }
 
-pub fn relock_and_install(store: &Store, root: &std::path::Path, manifest: &Manifest, update: bool) -> Result<()> {
-    let previous = Lockfile::load(root)?;
-    let mut r = Resolver::new(store);
-    let lock = r.lock(manifest, previous.as_ref(), update)?;
-    lock.save(root)?;
-    spm_resolve::install::install(store, root, &lock, true)?;
-    // Point the project's imports at the new versions of changed direct dependencies.
-    if let Some(prev) = &previous {
-        let changes: Vec<(PackageId, Option<PackageId>)> = prev
-            .direct
-            .iter()
-            .filter_map(|(k, d)| match lock.direct.get(k) {
-                Some(n) if n.package == d.package => None,
-                Some(n) => Some((d.package.clone(), Some(n.package.clone()))),
-                None => Some((d.package.clone(), None)),
-            })
-            .collect();
-        if !changes.is_empty() {
-            let r = imports::retarget(root, &changes)?;
-            if r.rewritten > 0 {
-                println!("updated {} import(s) in {} file(s) to the new versions", r.rewritten, r.files);
-            }
-            for b in &r.broken {
-                println!("warning: {b}");
-            }
-        }
+fn print_retarget(o: &LockOutcome) {
+    if o.retarget.rewritten > 0 {
+        println!("updated {} import(s) in {} file(s) to the new versions", o.retarget.rewritten, o.retarget.files);
     }
-    Ok(())
+    for b in &o.retarget.broken {
+        println!("warning: {b}");
+    }
 }
 
 fn parse_source(s: &str) -> Result<(String, DepSpec)> {

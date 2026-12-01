@@ -1,0 +1,14 @@
+[package]
+name = "spm-install"
+description = "Materialising lib/ from spm.lock: copy pristine trees, rewrite imports, verify tree hashes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+spm-core.workspace = true
+spm-rewrite.workspace = true
+spm-store.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true

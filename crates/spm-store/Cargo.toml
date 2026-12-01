@@ -1,0 +1,15 @@
+[package]
+name = "spm-store"
+description = "The spm store: pristine package trees, resolution views, local sources, and metadata and resolution caches."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+spm-core.workspace = true
+spm-source.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+walkdir.workspace = true

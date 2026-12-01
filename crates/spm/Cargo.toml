@@ -1,30 +1,19 @@
 [package]
 name = "spm"
-description = "A Solidity package manager without remappings or git submodules."
+description = "A Solidity package manager without remappings or git submodules: the library API (add, remove, update, install, check, migrate)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "spm"
-path = "src/main.rs"
-
 [dependencies]
 spm-core.workspace = true
 spm-rewrite.workspace = true
 spm-source.workspace = true
+spm-store.workspace = true
+spm-install.workspace = true
 spm-resolve.workspace = true
 anyhow.workspace = true
-clap.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 walkdir.workspace = true
-
-[dev-dependencies]
-base64.workspace = true
-flate2.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-tar.workspace = true
-tempfile = "3"

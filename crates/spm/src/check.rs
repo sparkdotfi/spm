@@ -1,96 +1,101 @@
-//! `spm check`: the project rules of DESIGN.md section 4 and 10.
+//! `check`: the project rules (DESIGN.md sections 4 and 10) and `lib/` against `spm.lock`.
 
+use crate::project;
 use anyhow::Result;
 use spm_core::{LIB_DIR, Lockfile, Manifest};
-use spm_source::Store;
-use std::collections::BTreeSet;
+use spm_store::Store;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<usize> {
-    let mut problems = 0;
-    let mut bad = |msg: String| {
-        println!("problem: {msg}");
-        problems += 1;
-    };
+/// Problems make the project invalid; warnings don't.
+#[derive(Debug, Default)]
+pub struct CheckReport {
+    pub problems: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl CheckReport {
+    pub fn ok(&self) -> bool {
+        self.problems.is_empty()
+    }
+}
+
+/// Check the project at `root`. With `deep`, every installed package is re-hashed instead of
+/// trusting the install state.
+pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<CheckReport> {
+    let mut r = CheckReport::default();
     let _ = Manifest::load(root)?;
     let lock = Lockfile::load(root)?.ok_or_else(|| anyhow::anyhow!("no spm.lock"))?;
 
     for p in &lock.packages {
         if let Some(u) = &p.unreleased {
-            println!("warning: {} is pinned to an unreleased commit, {u} (a dependency of a dependency; recorded in spm.lock)", p.id);
+            r.warnings.push(format!("{} is pinned to an unreleased commit, {u} (a dependency of a dependency; recorded in spm.lock)", p.id));
         }
     }
 
     // foundry.toml / remappings.txt.
     if root.join("remappings.txt").exists() {
-        bad("remappings.txt exists; delete it".into());
+        r.problems.push("remappings.txt exists; delete it".into());
     }
     match std::fs::read_to_string(root.join("foundry.toml")).ok().map(|s| s.parse::<toml::Table>()) {
         Some(Ok(cfg)) => {
             let profiles = cfg.get("profile").and_then(|p| p.as_table()).cloned().unwrap_or_default();
             for (name, prof) in &profiles {
                 if prof.get("remappings").is_some() {
-                    bad(format!("foundry.toml [profile.{name}] sets `remappings`"));
+                    r.problems.push(format!("foundry.toml [profile.{name}] sets `remappings`"));
                 }
                 if prof.get("include_paths").is_some() {
-                    bad(format!("foundry.toml [profile.{name}] sets `include_paths`"));
+                    r.problems.push(format!("foundry.toml [profile.{name}] sets `include_paths`"));
                 }
             }
             if profiles.get("default").and_then(|p| p.get("auto_detect_remappings")).and_then(|v| v.as_bool()) != Some(false) {
-                bad("foundry.toml [profile.default] must set `auto_detect_remappings = false`".into());
+                r.problems.push("foundry.toml [profile.default] must set `auto_detect_remappings = false`".into());
             }
             let pinned = |k: &str| profiles.get("default").and_then(|p| p.get(k)).is_some();
             if !pinned("solc") && !pinned("solc_version") {
-                println!("warning: solc version is not pinned in foundry.toml; bytecode can change with forge's default");
+                r.warnings.push("solc version is not pinned in foundry.toml; bytecode can change with forge's default".into());
             }
             if !pinned("evm_version") {
-                println!("warning: evm_version is not pinned in foundry.toml; forge's default changes between releases");
+                r.warnings.push("evm_version is not pinned in foundry.toml; forge's default changes between releases".into());
             }
         }
-        Some(Err(e)) => bad(format!("foundry.toml does not parse: {e}")),
-        None => println!("warning: no foundry.toml"),
+        Some(Err(e)) => r.problems.push(format!("foundry.toml does not parse: {e}")),
+        None => r.warnings.push("no foundry.toml".into()),
     }
 
-    // Project imports.
+    // Project imports: relative, existing, and only into direct dependencies.
     let direct: BTreeSet<String> = lock.direct.values().map(|d| format!("{LIB_DIR}/{}/", d.package.dir())).collect();
-    for dir in crate::imports::project_dirs(root) {
-        for file in spm_resolve::solidity_files(&root.join(&dir)) {
-            let file = format!("{dir}/{file}");
-            let src = std::fs::read_to_string(root.join(&file))?;
-            let Ok(imports) = spm_rewrite::find_imports(&src) else {
-                bad(format!("{file}: import path with escape sequence"));
+    for file in project::source_files(root)? {
+        let Some(imports) = &file.imports else {
+            r.problems.push(format!("{}: import path with escape sequence", file.path));
+            continue;
+        };
+        for imp in imports {
+            let p = &imp.path;
+            // Every import is relative: it then resolves the same way whatever the compiler's base
+            // path, in every tool.
+            let Some(t) = project::relative_target(&file.path, p) else {
+                r.problems.push(format!("{}: import \"{p}\" is not relative (use ./ or ../)", file.path));
                 continue;
             };
-            for imp in imports {
-                let p = &imp.path;
-                // Every import is relative: it then resolves the same way whatever the compiler's
-                // base path, in every tool.
-                let target = if p.starts_with("./") || p.starts_with("../") {
-                    spm_rewrite::normalize(&Path::new(&file).parent().unwrap().join(p))
-                } else {
-                    bad(format!("{file}: import \"{p}\" is not relative (use ./ or ../)"));
-                    continue;
-                };
-                let t = target.to_string_lossy().replace('\\', "/");
-                if !root.join(&target).is_file() {
-                    bad(format!("{file}: import \"{p}\" does not exist"));
-                } else if (t.starts_with("lib/github/") || t.starts_with("lib/npm/")) && !direct.iter().any(|d| t.starts_with(d)) {
-                    bad(format!("{file}: import \"{p}\" reaches a package that is not a direct dependency"));
-                }
+            if !root.join(&t).is_file() {
+                r.problems.push(format!("{}: import \"{p}\" does not exist", file.path));
+            } else if (t.starts_with("lib/github/") || t.starts_with("lib/npm/")) && !direct.iter().any(|d| t.starts_with(d)) {
+                r.problems.push(format!("{}: import \"{p}\" reaches a package that is not a direct dependency", file.path));
             }
         }
     }
 
     // lib/ matches the lockfile.
-    let installed = spm_resolve::install::installed_dirs(&root.join(LIB_DIR));
+    let installed = spm_install::installed_dirs(&root.join(LIB_DIR));
     let wanted: BTreeSet<String> = lock.packages.iter().map(|p| p.id.dir()).collect();
     for d in wanted.difference(&installed) {
-        bad(format!("{LIB_DIR}/{d} is missing; run `spm install`"));
+        r.problems.push(format!("{LIB_DIR}/{d} is missing; run `spm install`"));
     }
     for d in installed.difference(&wanted) {
-        bad(format!("{LIB_DIR}/{d} is not in spm.lock; run `spm install`"));
+        r.problems.push(format!("{LIB_DIR}/{d} is not in spm.lock; run `spm install`"));
     }
-    let state: std::collections::BTreeMap<String, String> = std::fs::read_to_string(root.join(LIB_DIR).join(".spm-state.json"))
+    let state: BTreeMap<String, String> = std::fs::read_to_string(root.join(LIB_DIR).join(".spm-state.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -101,7 +106,7 @@ pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<usize> {
         }
         let h = if deep { spm_core::tree_hash(&dir)? } else { state.get(&p.id.dir()).cloned().unwrap_or_default() };
         if h != p.installed {
-            bad(format!("{LIB_DIR}/{} differs from spm.lock (modified or stale); run `spm install`", p.id.dir()));
+            r.problems.push(format!("{LIB_DIR}/{} differs from spm.lock (modified or stale); run `spm install`", p.id.dir()));
         }
     }
 
@@ -119,8 +124,8 @@ pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<usize> {
             }
         }
         if with > 0 {
-            bad(format!("{with} artifact(s) in out/ have remappings in their metadata; rebuild after fixing the above"));
+            r.problems.push(format!("{with} artifact(s) in out/ have remappings in their metadata; rebuild after fixing the above"));
         }
     }
-    Ok(problems)
+    Ok(r)
 }

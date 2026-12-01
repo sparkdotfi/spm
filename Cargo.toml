@@ -13,6 +13,9 @@ spm-core = { path = "crates/spm-core" }
 spm-rewrite = { path = "crates/spm-rewrite" }
 spm-source = { path = "crates/spm-source" }
 spm-resolve = { path = "crates/spm-resolve" }
+spm-store = { path = "crates/spm-store" }
+spm-install = { path = "crates/spm-install" }
+spm = { path = "crates/spm" }
 
 anyhow = "1"
 base64 = "0.22"

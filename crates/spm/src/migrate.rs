@@ -5,22 +5,44 @@
 //!    logic in the current checkout. Imports that reach into nested submodules make those
 //!    packages direct dependencies too.
 //! 3. `spm.lock` is written and `lib/` installed.
-//! 4. Each project import that must change is reported; with `--apply` it is rewritten.
+//! 4. Each project import that must change is reported; with `apply` it is rewritten.
 
+use crate::project;
 use anyhow::{Context, Result};
-use spm_core::{DepSpec, LIB_DIR, Lockfile, Manifest, PackageId};
-use spm_source::{Store, store::Mount};
+use spm_core::{DepSpec, LIB_DIR, Manifest, PackageId};
+use spm_store::{Mount, Store};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-struct Edit {
-    file: String,
-    import: String,
-    new: String,
+/// One project import that must change.
+#[derive(Debug, Clone)]
+pub struct Edit {
+    pub file: String,
+    pub import: String,
+    pub new: String,
 }
 
-pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
+/// What `migrate` did.
+#[derive(Debug)]
+pub struct MigrateReport {
+    /// Submodule checkouts registered as local sources, and how many of them were clean enough to
+    /// resolve in place.
+    pub local_sources: usize,
+    pub resolved_in_place: usize,
+    pub direct_dependencies: usize,
+    pub outcome: crate::LockOutcome,
+    /// Packages that were nested submodules but are imported by the project, so became direct.
+    pub promoted: Vec<PackageId>,
+    /// Project imports that didn't resolve in the current checkout.
+    pub unresolved: Vec<String>,
+    /// Import changes (also written to `spm-migrate.json`).
+    pub edits: Vec<Edit>,
+    /// Whether `edits` were applied, and to how many files.
+    pub applied: Option<usize>,
+}
+
+pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<MigrateReport> {
     // Top-level submodules from the index (the pinned commits) and .gitmodules.
     let ls = Command::new("git").arg("-C").arg(root).args(["ls-files", "-s"]).output()?;
     let gm = Command::new("git").arg("-C").arg(root).args(["config", "-f", ".gitmodules", "--list"]).output()?;
@@ -57,8 +79,7 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
 
     // Every submodule checkout, at any depth, is a local source: its objects give pristine trees
     // without downloads, and a clean one is the package's resolution view in place.
-    let (n_local, n_view) = register_local(store, root);
-    eprintln!("using {n_local} local submodule checkout(s), {n_view} clean enough to resolve in place");
+    let (local_sources, resolved_in_place) = register_local(store, root);
 
     // Resolve the project's own imports with forge, in the current checkout.
     let mut edits = Vec::new();
@@ -68,37 +89,33 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
         let id = same_commit(&needed, m.id.clone());
         needed.entry(id).or_insert_with(|| m.path.rsplit('/').next().unwrap().to_string());
     }
-    let mut project = spm_resolve::ProjectResolver::new(store);
-    for dir in crate::imports::project_dirs(root) {
-        for file in spm_resolve::solidity_files(&root.join(&dir)) {
-            let file = format!("{dir}/{file}");
-            let src = std::fs::read_to_string(root.join(&file))?;
-            let Ok(imports) = spm_rewrite::find_imports(&src) else { continue };
-            for imp in imports {
-                let Some(abs) = project.resolve(root, &file, &imp.path)? else {
-                    unresolved.push(format!("{file}: \"{}\"", imp.path));
-                    continue;
-                };
-                let Ok(rel) = abs.strip_prefix(root) else { continue };
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                let Some((owner, inner)) = owner(store, &mounts, &rel)? else {
-                    // A project file imported non-relatively (e.g. `src/Foo.sol`): make it relative.
-                    if !imp.path.starts_with("./") && !imp.path.starts_with("../") {
-                        edits.push(Edit { file: file.clone(), import: imp.path.clone(), new: spm_rewrite::relative_import(&file, &rel) });
-                    }
-                    continue;
-                };
-                // The same commit reached under another name (renamed repository) is one package.
-                let owner = same_commit(&needed, owner);
-                needed.entry(owner.clone()).or_insert_with(|| match &owner {
-                    PackageId::Github { repo, .. } => repo.clone(),
-                    PackageId::Npm { name, .. } => name.clone(),
-                });
-                let target = format!("{LIB_DIR}/{}/{inner}", owner.dir());
-                let new = spm_rewrite::relative_import(&file, &target);
-                if new != imp.path {
-                    edits.push(Edit { file: file.clone(), import: imp.path.clone(), new });
+    let mut resolver = spm_resolve::ProjectResolver::new(store);
+    let files = project::source_files(root)?;
+    for file in &files {
+        for imp in file.imports.iter().flatten() {
+            let Some(abs) = resolver.resolve(root, &file.path, &imp.path)? else {
+                unresolved.push(format!("{}: \"{}\"", file.path, imp.path));
+                continue;
+            };
+            let Ok(rel) = abs.strip_prefix(root) else { continue };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            let Some((owner, inner)) = owner(store, &mounts, &rel)? else {
+                // A project file imported non-relatively (e.g. `src/Foo.sol`): make it relative.
+                if !project::is_relative(&imp.path) {
+                    edits.push(Edit { file: file.path.clone(), import: imp.path.clone(), new: spm_rewrite::relative_import(&file.path, &rel) });
                 }
+                continue;
+            };
+            // The same commit reached under another name (renamed repository) is one package.
+            let owner = same_commit(&needed, owner);
+            needed.entry(owner.clone()).or_insert_with(|| match &owner {
+                PackageId::Github { repo, .. } => repo.clone(),
+                PackageId::Npm { name, .. } => name.clone(),
+            });
+            let target = format!("{LIB_DIR}/{}/{inner}", owner.dir());
+            let new = spm_rewrite::relative_import(&file.path, &target);
+            if new != imp.path {
+                edits.push(Edit { file: file.path.clone(), import: imp.path.clone(), new });
             }
         }
     }
@@ -113,50 +130,37 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
         let key = if *n == 1 { name.clone() } else { format!("{name}-{}", &commit[..8]) };
         manifest.dependencies.insert(key, DepSpec { github: Some(format!("{org}/{repo}")), commit: Some(commit.clone()), ..Default::default() });
     }
-    crate::relock_and_install(store, root, &manifest, false)?;
+    let outcome = crate::lock(store, root, &manifest, false)?;
     manifest.save(root)?;
-    let lock = Lockfile::load(root)?.unwrap();
 
-    // Report.
-    println!("\nwrote spm.toml ({} direct dependencies) and spm.lock ({} packages)", manifest.dependencies.len(), lock.packages.len());
-    let nested: Vec<_> = needed.keys().filter(|id| !mounts.iter().any(|m| &m.id == *id)).collect();
-    for id in nested {
-        println!("note: project imports reach {id}, which was a nested submodule; it is now a direct dependency");
-    }
-    if !unresolved.is_empty() {
-        println!("warning: {} project import(s) did not resolve in the current checkout:", unresolved.len());
-        for u in &unresolved {
-            println!("  {u}");
-        }
-    }
-    let report = root.join("spm-migrate.json");
+    let promoted: Vec<PackageId> = needed.keys().filter(|id| !mounts.iter().any(|m| &m.id == *id)).cloned().collect();
     let json: Vec<_> = edits.iter().map(|e| serde_json::json!({"file": e.file, "import": e.import, "new": e.new})).collect();
-    std::fs::write(&report, serde_json::to_string_pretty(&json)?)?;
-    if apply {
-        let mut by_file: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
+    std::fs::write(root.join("spm-migrate.json"), serde_json::to_string_pretty(&json)?)?;
+    let applied = if apply {
+        let mut by_file: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
         for e in &edits {
-            by_file.entry(&e.file).or_default().insert(&e.import, &e.new);
+            by_file.entry(&e.file).or_default().insert(e.import.clone(), e.new.clone());
         }
-        for (file, map) in &by_file {
-            let src = std::fs::read_to_string(root.join(file))?;
-            let reps = spm_rewrite::find_imports(&src)
-                .map_err(|e| anyhow::anyhow!("{file}: {e:?}"))?
-                .into_iter()
-                .filter_map(|i| map.get(i.path.as_str()).map(|n| (i, n.to_string())))
-                .collect();
-            std::fs::write(root.join(file), spm_rewrite::apply(&src, reps))?;
+        for file in &files {
+            if let Some(map) = by_file.get(file.path.as_str()) {
+                project::rewrite(root, file, map)?;
+            }
         }
-        println!("rewrote {} import(s) in {} file(s) (listed in spm-migrate.json)", edits.len(), by_file.len());
+        Some(by_file.len())
     } else {
-        println!("{} project import(s) must change; they are listed in spm-migrate.json (rerun with --apply to rewrite them)", edits.len());
-    }
-    println!(
-        "\nto finish:\n  1. remove the git submodules (`git rm` each, delete .gitmodules) and add `lib/` to .gitignore\n  2. in foundry.toml: delete `remappings`, add `auto_detect_remappings = false`; delete remappings.txt\n  3. run `spm check` and `forge build`"
-    );
-    crate::print_duplicates(&lock);
-    Ok(())
+        None
+    };
+    Ok(MigrateReport {
+        local_sources,
+        resolved_in_place,
+        direct_dependencies: manifest.dependencies.len(),
+        outcome,
+        promoted,
+        unresolved,
+        edits,
+        applied,
+    })
 }
-
 /// Which package owns a project-relative path, walking submodule mounts. None = the project.
 fn owner(store: &Store, mounts: &[Mount], rel: &str) -> Result<Option<(PackageId, String)>> {
     for m in mounts {
@@ -204,7 +208,7 @@ fn register_local(store: &Store, dir: &Path) -> (usize, usize) {
             all_ok &= view_ok;
             counts.0 += 1;
             counts.1 += view_ok as usize;
-            store.add_local(sha, spm_source::store::LocalSource { dir: child, view_ok });
+            store.add_local(sha, spm_store::LocalSource { dir: child, view_ok });
         }
         all_ok
     }

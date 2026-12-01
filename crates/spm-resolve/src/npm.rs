@@ -2,7 +2,8 @@
 
 use anyhow::Result;
 use spm_core::{PackageId, Target};
-use spm_source::{Store, npm::Packument};
+use spm_source::npm::Packument;
+use spm_store::Store;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 

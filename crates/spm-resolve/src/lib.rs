@@ -14,14 +14,13 @@
 //! [`Resolver::lock`]).
 
 mod forge;
-pub mod install;
 mod npm;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use spm_core::{DepSpec, LockedPackage, Lockfile, Manifest, PackageId, Phantom, Target, Unresolved, UnresolvedReason, is_excluded};
 use spm_source::git::Reachability;
-use spm_source::Store;
+use spm_store::Store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -129,16 +128,12 @@ impl<'a> Resolver<'a> {
         out
     }
 
-    fn cache_file(&self, id: &PackageId) -> PathBuf {
-        self.store.root.join("meta").join("resolutions").join(format!("{}.json", id.dir()))
-    }
-
     /// Resolve one file's imports, from the per-package cache when possible.
     pub fn resolve_file(&mut self, id: &PackageId, file: &str) -> Result<FileRes> {
         if !self.cache.contains_key(id) {
-            let loaded: BTreeMap<String, FileRes> = std::fs::read_to_string(self.cache_file(id))
-                .ok()
-                .and_then(|s| serde_json::from_str::<CacheFile>(&s).ok())
+            let loaded: BTreeMap<String, FileRes> = self
+                .store
+                .read_meta::<CacheFile>(RESOLUTIONS, id)
                 .filter(|c| c.format == CACHE_FORMAT && c.spm == spm_core::SPM_MAJOR && c.forge_resolver == spm_core::FORGE_RESOLVER)
                 .map(|c| c.files)
                 .unwrap_or_default();
@@ -178,15 +173,13 @@ impl<'a> Resolver<'a> {
 
     fn save_caches(&mut self) -> Result<()> {
         for id in std::mem::take(&mut self.dirty) {
-            let path = self.cache_file(&id);
-            std::fs::create_dir_all(path.parent().unwrap())?;
             let c = CacheFile {
                 format: CACHE_FORMAT,
                 spm: spm_core::SPM_MAJOR,
                 forge_resolver: spm_core::FORGE_RESOLVER.to_string(),
                 files: self.cache[&id].clone(),
             };
-            std::fs::write(path, serde_json::to_string(&c)?)?;
+            self.store.write_meta(RESOLUTIONS, &id, &c)?;
         }
         Ok(())
     }
@@ -383,7 +376,7 @@ impl<'a> Resolver<'a> {
             for u in &unresolved {
                 self.log(format!("    warning: unresolved import in {id}: {u}"));
             }
-            let symlinks = spm_source::store::symlinks(&pristine);
+            let symlinks = spm_store::symlinks(&pristine);
             if !symlinks.is_empty() {
                 self.log(format!("    note: {id} contains {} symlinked non-Solidity file(s), not installed (listed in spm.lock)", symlinks.len()));
             }
@@ -399,7 +392,7 @@ impl<'a> Resolver<'a> {
                 phantom: a.phantom,
                 imports: a.imports,
             };
-            locked.installed = install::installed_hash(self.store, &locked)?;
+            locked.installed = spm_install::installed_hash(self.store, &locked)?;
             lock.packages.push(locked);
         }
         lock.packages.sort_by(|a, b| a.id.cmp(&b.id));
@@ -408,6 +401,8 @@ impl<'a> Resolver<'a> {
 }
 
 const CACHE_FORMAT: u32 = 2;
+/// Store cache kind holding per-package file resolutions.
+const RESOLUTIONS: &str = "resolutions";
 
 #[derive(Serialize, Deserialize)]
 struct CacheFile {

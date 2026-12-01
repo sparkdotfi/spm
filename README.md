@@ -58,12 +58,15 @@ and run `spm check` and `forge build`.
 
 ## Layout
 
-| Crate | Responsibility |
-|---|---|
-| `spm-core` | package IDs, tree hash, `spm.toml` / `spm.lock` |
-| `spm-rewrite` | finding import paths, relative-path rewriting |
-| `spm-source` | git (your own credentials) and npm fetching, the store (`~/.spm`, or `$SPM_HOME`) |
-| `spm-resolve` | forge v1.10.1 resolution per package, npm fallback, lockfile closure, install |
-| `spm` | CLI |
+| Crate | Responsibility | Depends on |
+|---|---|---|
+| `spm-core` | package IDs, tree hash, `spm.toml` / `spm.lock` formats | — |
+| `spm-rewrite` | finding import paths in Solidity, relative paths, byte-span edits | — |
+| `spm-source` | git (the user's own credentials) and npm registry access | core |
+| `spm-store` | the store (`$SPM_HOME`, default `~/.spm`): pristine trees, resolution views, local sources, per-package caches | core, source |
+| `spm-install` | materialising `lib/` from `spm.lock`, verifying tree hashes | core, rewrite, store |
+| `spm-resolve` | forge v1.10.1's resolution (in an isolated worker process), npm fallback, the lockfile closure | core, rewrite, source, store, install |
+| `spm` | the library API: `add`, `remove`, `update`, `install`, `check`, `migrate`, returning reports; `project` holds everything about the project's own imports | all of the above |
+| `spm-cli` | the `spm` binary: argument parsing and printing only | spm |
 
 `research/` holds the survey and prototype scripts behind the findings.
