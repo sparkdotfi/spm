@@ -127,6 +127,25 @@ Rules:
 - **Once a package ID is in the lockfile, its table is reused and never recomputed,** even if, for example, a newer npm version now matches one of its ranges. Only `spm update` re-resolves.
 - Together these make an installed package's content a pure function of (its upstream source, `spm` major version). It is byte-identical in every project that installs it.
 
+### 6.1 Duplicates and type conflicts (decided: Q42 option A)
+
+Each package uses **its own pins**. There is no automatic merging and no override mechanism. Findings F1 shows what today's remappings do instead: the top-level project silently redirects about a third of the imports between dependencies to other commits.
+
+Why this is right for Solidity:
+- Cargo, Go and npm merge two versions only when the publisher has promised compatibility through semver.
+- Solidity packages make no such promise, and an audited exact commit matters more than a version range.
+- So "never merge" is the strict form of what those ecosystems do.
+
+Consequences:
+- **Interfaces** can be cast across copies of a package. **Structs, enums, user-defined value types and errors can't.** For example, forge-std's `StdChains.Chain` passed into `xchain-helpers`.
+- **The project can always line up with a dependency.** Pinning your direct dependency to the same commit a library pins puts both in one folder, so their types are identical. This is choosing a compatible version, not overriding one.
+- If two dependencies expose types from *different* pins of the same repo and your code connects them, the fix is upstream: one of them bumps its pin. The tool surfaces this incompatibility instead of hiding it.
+
+The tool must make this easy to act on:
+- `spm add`, `spm check` and `spm tree --duplicates` list every repo installed at more than one commit, and which packages pull in each.
+- `spm explain` (also run automatically when `forge build` fails) maps solc type-mismatch errors back to packages. For example: "`StdChains.Chain` from forge-std@e4aef94 (via xchain-helpers) vs forge-std@bf909b2 (your direct dependency): pin forge-std to e4aef94, or ask xchain-helpers to upgrade."
+- `spm align <name> --to-match <package>` sets a direct dependency's pin to the commit another package uses. It's a convenience, not an override.
+
 ## 7. Rewriting
 
 Rewriting happens when a package is installed. It applies to every **non-test file** of the package.
@@ -229,19 +248,7 @@ Each crate is usable on its own, so integrating with forge means wiring, not por
 
 ## 12. Open questions
 
-**Q42: whose pins win for transitive dependencies?** See findings F1. Today, a remapping without a context in the top-level project silently redirects every dependency's imports, so forge already hoists one version per prefix. About a third of the imports between packages inside dependencies in `diamond-pau` and `spark-spells` resolve to a *different commit* than the dependency pins.
-
-Structs can't be cast across copies. `diamond-pau`'s fork tests pass forge-std's `StdChains.Chain` into `xchain-helpers`, which would fail to compile if each package kept its own forge-std. The options:
-
-- **A. Each package uses its own pins (current §6).**
-  - Pure: an installed package is identical in every project.
-  - Real builds change dependency versions and some no longer compile, with no fix short of forking the dependency.
-- **B. The top-level project's direct dependencies win.** If the project depends directly on repo R, every transitive reference to R uses the project's commit; otherwise packages use their own pins.
-  - An explicit, deterministic version of what forge does today. Fixes the struct problem, and migrated projects keep their current versions.
-  - Rewritten content then depends on the project. That still meets "same lockfile gives the same bytecode", but:
-    - a package's folder must also identify its resolution, for example by a hash suffix when it differs from the package's own pins;
-    - adding a direct dependency can change packages that are already installed, so `spm add` must list what it changes.
-- **C. npm-style peer dependencies.** Only packages that declare a peer dependency get the project's version. Principled, but almost no Foundry repo declares any.
+Q42 is decided: see §6.1. Each package uses its own pins.
 
 **Smaller open item:** bytecode equivalence hasn't been verified, because no compiler was available in the survey environment.
 
@@ -251,7 +258,7 @@ In scope: everything above.
 
 Acceptance:
 1. `spark-spells` and `sky-ecosystem/diamond-pau`, migrated by hand, build with `spm`.
-2. Their bytecode, ignoring metadata, is identical to the original submodule-plus-remappings build. Under Q42 option A this can't hold where today's build overrides a dependency's pins.
+2. Their bytecode, ignoring metadata, is identical to the original submodule-plus-remappings build *wherever today's build doesn't override a dependency's pins*. Every difference must be explained by a version change listed by `spm tree --duplicates`.
 3. Every artifact's metadata has `settings.remappings == []`.
 4. Two clean machines with the same lockfile produce identical CBOR metadata.
 5. Adding an unrelated package and rebuilding changes no existing artifact's metadata.
