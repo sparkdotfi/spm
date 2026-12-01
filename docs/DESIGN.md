@@ -37,7 +37,7 @@ A package's identity is its source plus an exact version. Names are not deduplic
 
 - `<sha12>` is the first 12 hex characters of the commit. If two commits of the same repo in one graph share a prefix, that's a hard error. Names are never lengthened automatically, because that would make a folder's name depend on the rest of the graph.
 - Tags never appear in folder names: tags can be moved, and may not exist.
-- GitHub `org` and `repo` use the canonical casing returned by the GitHub API, so `openzeppelin/...` and `OpenZeppelin/...` can't produce two folders.
+- GitHub `org` and `repo` are **canonicalised** at resolve time to the current name and casing GitHub reports, following redirects. Repos get renamed and transferred: `marsfoundation` → `sparkdotfi`, `makerdao` → `sky-ecosystem`, `morpho-labs` → `morpho-org` (see findings F2). Without this, `OpenZeppelin/...` and `openzeppelin/...`, or an old and a new organisation name, give one commit two folders. Once locked, a package ID never changes, even if the repo is renamed again later.
 
 ### 3.1 Requesting a version
 
@@ -57,7 +57,8 @@ Whatever a request resolves to is frozen in the lockfile. `install` never resolv
 GitHub serves any commit in a repo's **fork network** under the parent repo's URL. Without a check, `github/OpenZeppelin/openzeppelin-contracts/<sha>` could be an attacker's fork commit.
 
 - **Direct dependencies:** the commit must be reachable from a tag or from the default branch of the named repo. This also enforces "no depending on unmerged work".
-- **Transitive dependencies** (pins inside other packages): the commit must at least belong to the named repo, not just its fork network. Whether to also require the stricter direct-dependency rule is an open question (§12): real-world submodule pins sometimes sit on feature branches.
+- **Transitive dependencies:** the same rule. In the survey, every transitive pin passed it (findings F6).
+- A commit that is only reachable through the fork network is always rejected.
 
 ## 4. Project layout and rules
 
@@ -108,7 +109,8 @@ For each package, `spm` builds a **resolution table**: import prefix → (target
 - the package's `foundry.toml` remappings (default profile) and its `remappings.txt`
 - forge's auto-detected remappings over the package's `lib/`. For this, `spm` fetches its submodules at their pinned commits.
 - `.gitmodules` plus the commits the submodules are pinned to, read from the git tree
-- for npm packages and Hardhat-style repos, `package.json` `dependencies` and `peerDependencies`, which resolve imports through `node_modules`
+- for npm packages, and for GitHub repos that have a `package.json`: `dependencies` and `peerDependencies`, which resolve imports through `node_modules`
+- npm/yarn **workspaces**: the `workspaces` field maps a workspace package name (e.g. `@layerzerolabs/lz-evm-protocol-v2`) to a folder in the same repo, so the import resolves to the package itself (findings F3)
 - context-specific remappings (`context:prefix=target`), so the table is keyed by (context, prefix)
 
 Each resolved target becomes a package ID:
@@ -129,9 +131,12 @@ Rules:
 
 Rewriting happens when a package is installed. It applies to every **non-test file** of the package.
 
-Test and script files are excluded:
+Excluded files:
 - files under the package's configured `test`/`script` folders (default `test/`, `script/`)
+- `tests/`, `scripts/`, `certora/` and `examples/` folders
 - files ending in `*.t.sol` or `*.s.sol`
+
+`mocks/` is deliberately **not** excluded: projects import OZ's `contracts/mocks/` (findings F5).
 
 Excluded files are copied unchanged, and nothing is fetched for their imports.
 
@@ -143,7 +148,7 @@ Algorithm, for each import in each non-test `.sol` file:
    - A relative import that leaves the package itself (e.g. `../lib/forge-std/src/Test.sol` into a submodule), or a non-relative import, is resolved by the longest prefix match in the resolution table.
 3. Compute the path from the importing file's folder to the target file. Always use `/`, and always start with `./` or `../`. Without that prefix, solc would treat the path as non-relative.
 4. Replace **only the byte span of the path string**. Every other byte stays as it was.
-5. If an import can't be resolved: leave it untouched, record it under `unresolved` in the lockfile, and warn. See §12.
+5. If an import can't be resolved: leave it untouched, record it under `unresolved` in the lockfile, and warn. Never fail. Failing would block OZ, Aave, Uniswap v4 and LayerZero, which all ship files that can't be resolved, such as Certora harnesses and undeclared imports (findings F5). `spm check` reports it if user code reaches such a file.
 
 Because a file's source unit name decides how relative imports resolve, every file in `lib/` ends up with a source unit name `lib/<source>/<id>/<path>`. This holds no matter how the user's code reaches it.
 
@@ -182,6 +187,7 @@ The hash is always computed over the **extracted tree**, never over the archive 
 
 - `spm install` makes `lib/` exactly match the lockfile. It adds missing packages and removes anything not listed.
 - Fetching uses GitHub archive downloads (codeload) and npm tarballs. It never clones.
+- **Private repos** are fetched with the user's own `git` setup (credential helper or SSH): a shallow fetch of the exact commit, then `git archive`. Access is the user's responsibility. Because hashes are over the extracted tree, the fetch method never affects the result.
 - A global content-addressed store at `~/.spm/store/<installed-hash>/` holds rewritten trees. `lib/` gets **copies**, or reflinks where the filesystem supports them.
   - Never symlinks: a symlinked folder would break the `../` structure for IDEs.
   - Never hardlinks: editing a file in `lib/` would silently corrupt the store.
@@ -223,10 +229,21 @@ Each crate is usable on its own, so integrating with forge means wiring, not por
 
 ## 12. Open questions
 
-1. **Commit rules for transitive pins** (§3.2): require reachability from a tag or the default branch, as for direct dependencies, or only that the commit belongs to the repo? Check against the proving-ground repos.
-2. **Unresolved imports in non-test files** (§7 step 5): warn and record them, or fail `add`? Real repos have stray folders (`certora/`, `echidna/`, `audits/`) whose imports won't resolve.
-3. **Test and script exclusion rules:** are the configured folders plus `*.t.sol`/`*.s.sol` enough, or are more patterns needed (`mocks/`, `harness/`, …)?
-4. **Private GitHub repositories and auth:** v1 targets public repos, with an optional `GITHUB_TOKEN` for rate limits.
+**Q42: whose pins win for transitive dependencies?** See findings F1. Today, a remapping without a context in the top-level project silently redirects every dependency's imports, so forge already hoists one version per prefix. About a third of the imports between packages inside dependencies in `diamond-pau` and `spark-spells` resolve to a *different commit* than the dependency pins.
+
+Structs can't be cast across copies. `diamond-pau`'s fork tests pass forge-std's `StdChains.Chain` into `xchain-helpers`, which would fail to compile if each package kept its own forge-std. The options:
+
+- **A. Each package uses its own pins (current §6).**
+  - Pure: an installed package is identical in every project.
+  - Real builds change dependency versions and some no longer compile, with no fix short of forking the dependency.
+- **B. The top-level project's direct dependencies win.** If the project depends directly on repo R, every transitive reference to R uses the project's commit; otherwise packages use their own pins.
+  - An explicit, deterministic version of what forge does today. Fixes the struct problem, and migrated projects keep their current versions.
+  - Rewritten content then depends on the project. That still meets "same lockfile gives the same bytecode", but:
+    - a package's folder must also identify its resolution, for example by a hash suffix when it differs from the package's own pins;
+    - adding a direct dependency can change packages that are already installed, so `spm add` must list what it changes.
+- **C. npm-style peer dependencies.** Only packages that declare a peer dependency get the project's version. Principled, but almost no Foundry repo declares any.
+
+**Smaller open item:** bytecode equivalence hasn't been verified, because no compiler was available in the survey environment.
 
 ## 13. v1 scope and acceptance
 
@@ -234,7 +251,7 @@ In scope: everything above.
 
 Acceptance:
 1. `spark-spells` and `sky-ecosystem/diamond-pau`, migrated by hand, build with `spm`.
-2. Their bytecode, ignoring metadata, is identical to the original submodule-plus-remappings build.
+2. Their bytecode, ignoring metadata, is identical to the original submodule-plus-remappings build. Under Q42 option A this can't hold where today's build overrides a dependency's pins.
 3. Every artifact's metadata has `settings.remappings == []`.
 4. Two clean machines with the same lockfile produce identical CBOR metadata.
 5. Adding an unrelated package and rebuilding changes no existing artifact's metadata.
