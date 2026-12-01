@@ -32,7 +32,7 @@ spm why forge-std                                       # which chains pull a pa
 spm check                                               # project rules + lib/ matches spm.lock
 ```
 
-In your own code, import with relative paths (or paths starting with `lib/`):
+In your own code, import **only direct dependencies** (those in `spm.toml`), and always with relative paths:
 
 ```solidity
 import { Test } from "../lib/github/foundry-rs/forge-std/15b2df92a05d/src/Test.sol";
