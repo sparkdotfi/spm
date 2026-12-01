@@ -139,20 +139,77 @@ is in the lockfile, its resolution is frozen; only `spm update` re-resolves.
 
 ## Getting started
 
-**Prebuilt binaries.** Each tagged release (`v*`) has binaries for Linux (x86_64, ARM64) and macOS
-(Apple Silicon, Intel) on the [Releases](https://github.com/sparkdotfi/spm/releases) page:
+### Install a prebuilt binary
+
+Every tagged release has binaries for Linux and macOS on the
+[Releases page](https://github.com/sparkdotfi/spm/releases):
+
+| Your machine | `TARGET` |
+|---|---|
+| macOS, Apple Silicon (M1 and later) | `aarch64-apple-darwin` |
+| macOS, Intel | `x86_64-apple-darwin` |
+| Linux, x86_64 | `x86_64-unknown-linux-gnu` |
+| Linux, ARM64 | `aarch64-unknown-linux-gnu` |
+
+Download, verify and install (no `sudo` needed; this puts `spm` in `~/.local/bin`):
 
 ```sh
-shasum -a 256 -c spm-v0.1.0-aarch64-apple-darwin.tar.gz.sha256   # pick your platform
-tar -xzf spm-v0.1.0-aarch64-apple-darwin.tar.gz
-sudo mv spm-v0.1.0-aarch64-apple-darwin/spm /usr/local/bin/      # or anywhere on your PATH
+VERSION=v0.1.0
+TARGET=aarch64-apple-darwin          # from the table above
+NAME="spm-$VERSION-$TARGET"
+BASE="https://github.com/sparkdotfi/spm/releases/download/$VERSION"
+
+cd "$(mktemp -d)"
+curl -fsSLO "$BASE/$NAME.tar.gz"
+curl -fsSLO "$BASE/$NAME.tar.gz.sha256"
+shasum -a 256 -c "$NAME.tar.gz.sha256"   # must print: OK  (or: sha256sum -c ...)
+tar -xzf "$NAME.tar.gz"
+mkdir -p ~/.local/bin && mv "$NAME/spm" ~/.local/bin/
+```
+
+Make sure `~/.local/bin` is on your `PATH` (for example, add `export PATH="$HOME/.local/bin:$PATH"`
+to `~/.zshrc` or `~/.bashrc`), then check:
+
+```sh
 spm --version
 ```
 
-On macOS, if Gatekeeper blocks the unsigned binary: `xattr -d com.apple.quarantine "$(which spm)"`.
-You still need `git` and `curl` on `PATH`.
+- **macOS:** the binary isn't signed. If Gatekeeper blocks it ("cannot be opened because the
+  developer cannot be verified"), run `xattr -d com.apple.quarantine ~/.local/bin/spm` once.
+- **Linux:** the binaries need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36, or later).
+- **Both:** `spm` needs `git` and `curl` on your `PATH` (it uses your own `git` setup, so private
+  repositories work with your usual credentials).
 
-**From source.** Requirements: **Rust 1.100** (pinned in `rust-toolchain.toml`; forge v1.10.1's crates need it),
+To upgrade, repeat with the new `VERSION`. To uninstall: `rm ~/.local/bin/spm`, and optionally
+`rm -rf ~/.spm` (the store of downloaded packages).
+
+### First steps
+
+In a new Foundry project:
+
+```sh
+spm add foundry-rs/forge-std
+spm add OpenZeppelin/openzeppelin-contracts --tag v5.0.2 --name oz
+```
+
+This writes `spm.toml` and `spm.lock` and installs both packages into `lib/`. Import them with
+relative paths (the folder names are in `spm.lock` and `lib/`):
+
+```solidity
+import { Test } from "../lib/github/foundry-rs/forge-std/<sha12>/src/Test.sol";
+import { ERC20 } from "../lib/github/openzeppelin/openzeppelin-contracts/dbb6104ce834/contracts/token/ERC20/ERC20.sol";
+```
+
+Set `auto_detect_remappings = false` in `foundry.toml`, add `lib/github/`, `lib/npm/` and
+`lib/.spm-state.json` to `.gitignore`, commit `spm.toml` and `spm.lock`, then run `spm check` and
+`forge build`. On another machine or in CI, `spm install` recreates `lib/` exactly from `spm.lock`.
+
+In an existing project that uses git submodules, commit your work and run `spm migrate`: it does
+all of the above for you (see [Migrating an existing project](#migrating-an-existing-project)).
+
+### Build from source
+
+Requirements: **Rust 1.100** (pinned in `rust-toolchain.toml`; forge v1.10.1's crates need it),
 **`git`** and **`curl`** on `PATH`. Tested on Linux; macOS is expected to work but is untested.
 
 ```sh
@@ -160,15 +217,6 @@ git clone https://github.com/sparkdotfi/spm && cd spm
 cargo build --release
 ./target/release/spm --help
 ```
-
-Add this to your project's `foundry.toml`, so forge doesn't invent remappings from `lib/`:
-
-```toml
-[profile.default]
-auto_detect_remappings = false   # spm: imports are relative; no remappings
-```
-
-Add `lib/` to `.gitignore`, and commit `spm.toml` and `spm.lock`.
 
 ## Using spm
 
