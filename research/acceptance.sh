@@ -8,7 +8,9 @@ spm=${SPM:-$(dirname "$0")/../target/release/spm}
 rm -rf "$work" && cp -a "$orig" "$work" && rm -rf "$work/out" "$work/cache"
 cd "$work"
 echo "== spm migrate --apply"
-/usr/bin/time -f "migrate: %es" "$spm" migrate --apply > migrate.log 2>&1 || { tail -5 migrate.log; exit 1; }
+start=$SECONDS
+"$spm" migrate --apply > migrate.log 2>&1 || { tail -5 migrate.log; exit 1; }
+echo "migrate took $((SECONDS - start))s"
 grep -E "^wrote|^rewrote|^note|warning: (github|npm).*unreleased|warning: [0-9]+ project" migrate.log
 echo "== manual steps: remove submodules, drop remappings, auto_detect_remappings = false"
 for p in $(git config -f .gitmodules --get-regexp path | awk '{print $2}'); do rm -rf "$p"; done
