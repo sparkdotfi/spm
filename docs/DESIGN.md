@@ -37,7 +37,7 @@ A package's identity is its source plus an exact version. Names are not deduplic
 
 - `<sha12>` is the first 12 hex characters of the commit. If two commits of the same repo in one graph share a prefix, that's a hard error. Names are never lengthened automatically, because that would make a folder's name depend on the rest of the graph.
 - Tags never appear in folder names: tags can be moved, and may not exist.
-- GitHub `org` and `repo` are **canonicalised** at resolve time to the current name and casing GitHub reports, following redirects. Repos get renamed and transferred: `marsfoundation` → `sparkdotfi`, `makerdao` → `sky-ecosystem`, `morpho-labs` → `morpho-org` (see findings F2). Without this, `OpenZeppelin/...` and `openzeppelin/...`, or an old and a new organisation name, give one commit two folders. Once locked, a package ID never changes, even if the repo is renamed again later.
+- GitHub `org` and `repo` are **lowercased** (GitHub names are case-insensitive) and **canonicalised** at resolve time to the current name and casing GitHub reports, following redirects. Repos get renamed and transferred: `marsfoundation` → `sparkdotfi`, `makerdao` → `sky-ecosystem`, `morpho-labs` → `morpho-org` (see findings F2). Without this, `OpenZeppelin/...` and `openzeppelin/...`, or an old and a new organisation name, give one commit two folders. Once locked, a package ID never changes, even if the repo is renamed again later.
 
 ### 3.1 Requesting a version
 
@@ -57,7 +57,7 @@ Whatever a request resolves to is frozen in the lockfile. `install` never resolv
 GitHub serves any commit in a repo's **fork network** under the parent repo's URL. Without a check, `github/OpenZeppelin/openzeppelin-contracts/<sha>` could be an attacker's fork commit.
 
 - **Direct dependencies:** the commit must be reachable from a tag or from the default branch of the named repo. This also enforces "no depending on unmerged work".
-- **Transitive dependencies:** the same rule. In the survey, every transitive pin passed it (findings F6).
+- **Transitive dependencies:** the same rule by default. `--allow-unreleased-transitive` accepts a dependency of a dependency whose commit is on no tag or default branch, records it in the lockfile (`unreleased`), and `spm check` warns about it. A real case: `spark-gov-relay` pins `xchain-helpers` at a deleted-branch commit (findings F14). Through git alone, a deleted-branch commit is indistinguishable from a fork-network commit. The default is still open (§12).
 - A commit that is only reachable through the fork network is always rejected.
 
 ## 4. Project layout and rules
@@ -209,7 +209,8 @@ The hash is always computed over the **extracted tree**, never over the archive 
 ## 9. Install and the store
 
 - `spm install` makes `lib/` exactly match the lockfile. It adds missing packages and removes anything not listed.
-- Fetching uses GitHub archive downloads (codeload) and npm tarballs. It never clones.
+- **Draft:** GitHub packages are fetched with the user's `git`: a shallow fetch of the exact commit, then `git archive`. A separate history-only fetch (`--filter=tree:0`) checks the commit rule. npm packages come as registry tarballs, verified against their `integrity`. Archive downloads (codeload) can replace the git fetch later; the tree hash makes the method irrelevant.
+- Store (`$SPM_HOME`, default `~/.spm`): `git/` bare repos, `pristine/` upstream trees, `views/` packages with their submodules mounted (forge resolution only), `meta/` cached submodule mounts and canonical names. The draft rewrites at install time rather than caching rewritten trees.
 - **Private repos** are fetched with the user's own `git` setup (credential helper or SSH): a shallow fetch of the exact commit, then `git archive`. Access is the user's responsibility. Because hashes are over the extracted tree, the fetch method never affects the result.
 - A global content-addressed store at `~/.spm/store/<installed-hash>/` holds rewritten trees. `lib/` gets **copies**, or reflinks where the filesystem supports them.
   - Never symlinks: a symlinked folder would break the `../` structure for IDEs.
@@ -254,7 +255,15 @@ Each crate is usable on its own, so integrating with forge means wiring, not por
 
 Q42 is decided: see §6.1. Each package uses its own pins.
 
-**Smaller open item:** bytecode equivalence hasn't been verified, because no compiler was available in the survey environment.
+Raised by the draft's acceptance runs (findings F13–F15):
+
+1. **Rewrite every non-test file, or only what the project reaches?** Rewriting everything locks 43 packages for `spark-deployments`, of which the build uses 5 (F13). Option: resolve and rewrite only the files reachable from the project's `src/`, `test/` and `script/` imports, and recompute that set at `add`/`update`/`migrate` (and `spm sync`). `spm check` would flag an import of a file that hasn't been resolved yet. That's the `go mod tidy` model. The cost: the lockfile then depends on the project's imports, and importing a new dependency file means running `spm sync`.
+2. **Default for unreleased commits in dependencies of dependencies** (F14): strict (current), or warn-and-record by default?
+3. **Canonical names without API access** (F15): require a GitHub token for `add`/`update`, or keep a recorded rename table in the lockfile?
+4. **Changing a pin changes import paths in project code** (the folder name contains the commit). Should `spm align`/`update` offer to rewrite the project's imports as an explicit, opt-in step, as `migrate --apply` does?
+5. **Speed:** cold migrations take 6–8 minutes, dominated by building nested resolution views (hard-link copies of every submodule tree). Mounting only what forge's resolution needs, or caching per-package resolution tables across projects (they are context-free), should cut this substantially.
+
+**Smaller open item:** bytecode equivalence verified for `spark-deployments` (identical) and `diamond-pau` (explained difference); `spark-spells` awaits the upstream bump.
 
 ## 13. v1 scope and acceptance
 

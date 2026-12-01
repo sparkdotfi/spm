@@ -188,3 +188,35 @@ LayerZero devtools' `OptionsBuilder.sol` imports `solidity-bytes-utils` without 
 ### Reproducing
 
 All of this runs from the scripts in `research/repo-survey/` (see its README), plus `probe-forge`. `probe-forge` needs Rust ≥ 1.100. For a given forge release, swap its `rev` and `[patch]` section and use that release's `Cargo.lock`.
+
+## Draft acceptance (spm v0, forge resolver v1.10.1)
+
+Each project was migrated by `spm migrate --apply` on a copy, then by hand: submodules removed, `remappings` deleted, `auto_detect_remappings = false` added. Then `spm check` and real `forge build`.
+
+| | spark-deployments | diamond-pau | spark-spells |
+|---|---|---|---|
+| Direct dependencies / packages locked | 6 / 43 | 9 / 61 | 22 / 73 |
+| Project imports rewritten | 68 in 7 files | 248 | 240 in 27 files |
+| Migration time, cold store / warm | 8m22s / 12s | 6m05s / — | ~23m (incl. two aborted runs) / 7m |
+| `spm check` | ok | ok | ok, after one manual import fix (see below) |
+| `forge build` (v1.10.1) | **success** | 1 error: `createSelectFork` (F10) | 2 errors: `PoolKey`, `createFork` (F10) |
+| Deployable bytecode vs original build | **17/17 identical, byte for byte** (no CBOR metadata in this project) | 42/43 identical (metadata masked); `LayerZeroFacet` differs (F11) | not comparable until the F10 fixes |
+| Remappings in artifact metadata | 51 → **0** | 49 → **0** | 60 → **0** |
+| Clean `spm install` from an empty store | 12,626 files byte-identical, 28s | — | — |
+
+The build errors are exactly the ones predicted in F10: they need the same one project-side pin alignment and one upstream bump. Real forge reports the same errors as the prototype.
+
+### F13. Rewriting every non-test file over-fetches badly
+
+`spark-deployments` locks 43 packages, but its full build (tests and scripts included) compiles files from only **5** of them, and from **none** of the 22 npm packages. The rest are pulled in because LayerZero's monorepo packages have many files nobody imports: chain-specific libraries, hardhat-deploy proxies, Arbitrum/Optimism/Axelar/CCIP integrations. Each of those declares its own npm dependencies, and 5 OZ versions come along with them.
+
+Rewriting only what the project actually reaches would cut this to the packages that are used. See `DESIGN.md` §12.
+
+### F14. Commit-rule cases in the wild
+
+- **Pendle rewrote its default branch.** `main` is now a single squashed commit (2026-11-16) with no shared history. `spark-spells`' direct pin `b026075` ("5.8.4", May 2025) survives only on a leftover branch, with no tag. Under the strict rule, the only valid pin is the new `main`. Re-pinning also changed Pendle's folder layout, so forge's auto-detected `pendle-core-v2-public/` remapping changed meaning, and one `spark-spells` import stopped resolving. That's a live example of auto-detected remappings silently depending on a dependency's layout.
+- **A dependency of a dependency pinned to a deleted-branch commit.** `spark-gov-relay@60b57c9` pins `xchain-helpers` at `6be2397` (June 2024), which is on no branch or tag, probably a branch deleted after a squash merge. Through git alone this looks exactly like a fork-network commit. The draft rejects it by default; `--allow-unreleased-transitive` accepts it, records it in `spm.lock`, and `spm check` warns about it.
+
+### F15. Canonical names need the GitHub API
+
+The GitHub API isn't reachable from the environment these runs used, so renamed repositories keep the name their parent recorded: `makerdao/dss-test` rather than `sky-ecosystem/dss-test`, and `marsfoundation/*` rather than `sparkdotfi/*`. The same repository can then appear under two names in one graph. With API access, which needs a token for rate limits, names are canonicalised.
