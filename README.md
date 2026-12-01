@@ -31,6 +31,7 @@ spm tree --duplicates                                   # repositories installed
 spm why forge-std                                       # which chains pull a package in
 spm check                                               # project rules + lib/ matches spm.lock
 spm -q update                                           # -q: warnings only; -v / -vv: more detail
+spm gc --keep ../other-project                          # free the store (~/.spm) of what no listed project uses
 ```
 
 In your own code, import **only direct dependencies** (those in `spm.toml`), and always with relative paths:

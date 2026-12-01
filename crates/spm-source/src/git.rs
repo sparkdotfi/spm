@@ -174,23 +174,47 @@ pub fn archive_in(repo_dir: &Path, sha: &str, dest: &Path) -> Result<()> {
 /// Submodules pinned in commit `sha` of any repository, with their `.gitmodules` URLs.
 pub fn gitlinks_in(repo_dir: &Path, sha: &str) -> Result<Vec<Gitlink>> {
     let tree = run(git(repo_dir).args(["ls-tree", "-r", "-z", sha]))?;
-    let mut links = Vec::new();
-    for entry in tree.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let e = String::from_utf8_lossy(entry);
-        let Some((meta, path)) = e.split_once('\t') else { continue };
-        let mut m = meta.split(' ');
-        if m.next() == Some("160000") {
-            let commit = m.nth(1).unwrap_or_default().to_string();
-            links.push(Gitlink { path: path.to_string(), commit, url: None });
-        }
-    }
+    let links = parse_gitlinks(&tree);
     if links.is_empty() {
         return Ok(links);
     }
     let cfg = git(repo_dir).args(["config", "--blob", &format!("{sha}:.gitmodules"), "--list"]).output()?;
-    let cfg = String::from_utf8_lossy(&cfg.stdout);
+    Ok(with_urls(links, &String::from_utf8_lossy(&cfg.stdout)))
+}
+
+/// Submodules pinned in the index of the working tree at `dir` (the commits a checkout pins),
+/// with URLs from the working tree's `.gitmodules`.
+pub fn worktree_submodules(dir: &Path) -> Result<Vec<Gitlink>> {
+    let index = run(git(dir).args(["ls-files", "-s", "-z"]))?;
+    let links = parse_gitlinks(&index);
+    if links.is_empty() {
+        return Ok(links);
+    }
+    let cfg = git(dir).args(["config", "-f", ".gitmodules", "--list"]).output()?;
+    Ok(with_urls(links, &String::from_utf8_lossy(&cfg.stdout)))
+}
+
+/// Gitlink entries (mode 160000) from NUL-separated `ls-tree -z` (`160000 commit <sha>\t<path>`)
+/// or `ls-files -s -z` (`160000 <sha> <stage>\t<path>`) output.
+fn parse_gitlinks(out: &[u8]) -> Vec<Gitlink> {
+    let mut links = Vec::new();
+    for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let e = String::from_utf8_lossy(entry);
+        let Some((meta, path)) = e.split_once('\t') else { continue };
+        let fields: Vec<&str> = meta.split(' ').collect();
+        if fields.first() != Some(&"160000") {
+            continue;
+        }
+        let Some(commit) = fields.iter().find(|f| f.len() == 40 && f.bytes().all(|b| b.is_ascii_hexdigit())) else { continue };
+        links.push(Gitlink { path: path.to_string(), commit: commit.to_string(), url: None });
+    }
+    links
+}
+
+/// Attach URLs from `git config --list` output of a `.gitmodules` file.
+fn with_urls(mut links: Vec<Gitlink>, gitmodules: &str) -> Vec<Gitlink> {
     let mut by_name: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
-    for line in cfg.lines() {
+    for line in gitmodules.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let Some(k) = k.strip_prefix("submodule.") else { continue };
         if let Some(name) = k.strip_suffix(".path") {
@@ -202,7 +226,12 @@ pub fn gitlinks_in(repo_dir: &Path, sha: &str) -> Result<Vec<Gitlink>> {
     for l in &mut links {
         l.url = by_name.values().find(|(p, _)| p.as_deref() == Some(&l.path)).and_then(|(_, u)| u.clone());
     }
-    Ok(links)
+    links
+}
+
+/// Whether the repository at `dir` has commit `sha`'s objects.
+pub fn has_commit_at(dir: &Path, sha: &str) -> bool {
+    git(dir).args(["cat-file", "-e", &format!("{sha}^{{commit}}")]).output().map(|o| o.status.success()).unwrap_or(false)
 }
 
 /// A local checkout at exactly `sha` with nothing modified, untracked or ignored (ignored files
@@ -244,6 +273,27 @@ impl Reachability {
             Self::Unreachable => Some(Unreleased { reason: UnreleasedReason::NoBranchOrTag, branch: None }),
             Self::DefaultBranch(_) | Self::Tag(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn gitlinks_from_ls_tree_and_ls_files() {
+        let tree = format!("100644 blob {B}\tREADME.md\0160000 commit {A}\tlib/forge-std\0");
+        let index = format!("100644 {B} 0\tREADME.md\0160000 {A} 0\tlib/forge-std\0");
+        for out in [tree, index] {
+            let links = parse_gitlinks(out.as_bytes());
+            assert_eq!(links, vec![Gitlink { path: "lib/forge-std".into(), commit: A.into(), url: None }]);
+        }
+        let cfg = "submodule.forge-std.path=lib/forge-std\nsubmodule.forge-std.url=https://github.com/foundry-rs/forge-std\n";
+        let links = with_urls(parse_gitlinks(format!("160000 commit {A}\tlib/forge-std\0").as_bytes()), cfg);
+        assert_eq!(links[0].url.as_deref(), Some("https://github.com/foundry-rs/forge-std"));
     }
 }
 

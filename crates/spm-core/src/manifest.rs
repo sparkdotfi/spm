@@ -30,8 +30,10 @@ impl Default for SpmSection {
     }
 }
 
-/// One direct dependency. Exactly one of `github` / `npm`; at most one ref field.
+/// One direct dependency. Exactly one of `github` / `npm`; at most one ref field. Unknown keys
+/// (typos, or the removed `release`) are errors rather than silently ignored.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DepSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
@@ -39,8 +41,6 @@ pub struct DepSpec {
     pub npm: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,15 +52,14 @@ impl DepSpec {
         match (&self.github, &self.npm) {
             (Some(_), None) => {
                 if self.version.is_some() {
-                    bail!("dependency `{key}`: `version` is for npm; use tag, release or commit");
+                    bail!("dependency `{key}`: `version` is for npm; use tag or commit");
                 }
-                let refs = [&self.tag, &self.release, &self.commit].iter().filter(|r| r.is_some()).count();
-                if refs > 1 {
-                    bail!("dependency `{key}`: give at most one of tag, release, commit");
+                if self.tag.is_some() && self.commit.is_some() {
+                    bail!("dependency `{key}`: give at most one of tag, commit");
                 }
             }
             (None, Some(_)) => {
-                if self.tag.is_some() || self.release.is_some() || self.commit.is_some() {
+                if self.tag.is_some() || self.commit.is_some() {
                     bail!("dependency `{key}`: npm dependencies take `version` only");
                 }
             }
@@ -74,8 +73,6 @@ impl DepSpec {
         let src = self.github.as_ref().map(|g| format!("github:{g}")).or(self.npm.as_ref().map(|n| format!("npm:{n}")));
         let r = if let Some(t) = &self.tag {
             format!(" tag={t}")
-        } else if let Some(r) = &self.release {
-            format!(" release={r}")
         } else if let Some(c) = &self.commit {
             format!(" commit={c}")
         } else if let Some(v) = &self.version {
@@ -131,5 +128,8 @@ mod tests {
         assert_eq!(m.dependencies["oz"].requested(), "github:OpenZeppelin/openzeppelin-contracts tag=v5.0.2");
         let bad = DepSpec { github: Some("a/b".into()), tag: Some("x".into()), commit: Some("y".into()), ..Default::default() };
         assert!(bad.validate("bad").is_err());
+        // `release` was removed (it silently behaved like `tag`); unknown keys are errors.
+        let err = toml::from_str::<Manifest>("[dependencies]\nx = { github = \"a/b\", release = \"v1\" }\n").unwrap_err().to_string();
+        assert!(err.contains("release"), "{err}");
     }
 }

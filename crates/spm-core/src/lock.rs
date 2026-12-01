@@ -81,6 +81,7 @@ impl Lockfile {
         let s = std::fs::read_to_string(&p)?;
         let l: Self = toml::from_str(&s).with_context(|| format!("parsing {}", p.display()))?;
         anyhow::ensure!(l.format == LOCK_FORMAT, "unsupported lockfile format {}", l.format);
+        l.validate()?;
         anyhow::ensure!(
             l.spm == crate::SPM_MAJOR,
             "lockfile was written by spm major version {}, this is {}",
@@ -100,6 +101,26 @@ impl Lockfile {
             p.phantom.sort();
         }
         std::fs::write(root.join(LOCK_FILE), toml::to_string_pretty(&l)?)?;
+        Ok(())
+    }
+
+    /// Invariants a lockfile must hold: no two packages share an installed folder. Two commits of
+    /// one repository that share their first 12 characters would (DESIGN.md section 3); that is a
+    /// hard error, never a silent overwrite.
+    pub fn validate(&self) -> Result<()> {
+        let mut by_dir: std::collections::BTreeMap<String, &PackageId> = std::collections::BTreeMap::new();
+        for p in &self.packages {
+            if let Some(other) = by_dir.insert(p.id.dir(), &p.id)
+                && other != &p.id
+            {
+                anyhow::bail!(
+                    "{other} and {} would both install into lib/{}: two commits share their first {} characters",
+                    p.id,
+                    p.id.dir(),
+                    crate::SHORT_SHA
+                );
+            }
+        }
         Ok(())
     }
 
@@ -196,5 +217,38 @@ impl std::fmt::Display for Unreleased {
             (UnreleasedReason::OtherBranch, None) => write!(f, "only on a non-default branch"),
             (UnreleasedReason::NoBranchOrTag, _) => write!(f, "not on any branch or tag"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg(id: PackageId) -> LockedPackage {
+        LockedPackage {
+            id,
+            pristine: String::new(),
+            installed: String::new(),
+            integrity: None,
+            deps: vec![],
+            unresolved: vec![],
+            unreleased: None,
+            symlinks: vec![],
+            phantom: vec![],
+            imports: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn two_commits_sharing_a_folder_are_rejected() {
+        let a = PackageId::github("acme", "lib", "aaaaaaaaaaaa1111111111111111111111111111").unwrap();
+        let b = PackageId::github("acme", "lib", "aaaaaaaaaaaa2222222222222222222222222222").unwrap();
+        let c = PackageId::github("acme", "lib", "bbbbbbbbbbbb2222222222222222222222222222").unwrap();
+        let mut lock = Lockfile::new();
+        lock.packages = vec![pkg(a.clone()), pkg(c)];
+        lock.validate().unwrap();
+        lock.packages.push(pkg(b));
+        let err = lock.validate().unwrap_err().to_string();
+        assert!(err.contains("would both install into lib/github/acme/lib/aaaaaaaaaaaa"), "{err}");
     }
 }

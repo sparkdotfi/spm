@@ -5616,6 +5616,7 @@ dependencies = [
  "serde_json",
  "spm-core",
  "spm-source",
+ "tracing",
  "walkdir",
 ]
 

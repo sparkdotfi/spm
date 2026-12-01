@@ -7,13 +7,16 @@
 //!   imports at changed versions;
 //! - [`install`]: make `lib/` match `spm.lock` (never resolves);
 //! - [`check`]: the project rules and `lib/` against the lockfile;
-//! - [`migrate`]: convert a git-submodule + remappings project.
+//! - [`migrate`]: convert a git-submodule + remappings project;
+//! - [`gc`]: remove from the store what no given project uses.
 
 pub mod check;
+pub mod gc;
 pub mod migrate;
 pub mod project;
 
 pub use check::{CheckReport, check};
+pub use gc::{GcReport, gc};
 pub use migrate::{MigrateReport, migrate};
 pub use spm_install::InstallReport;
 pub use spm_store::Store;

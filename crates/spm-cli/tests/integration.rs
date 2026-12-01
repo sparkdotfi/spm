@@ -576,3 +576,81 @@ fn quiet_mode_keeps_warnings_only() {
     assert!(!out.contains("resolving"), "progress shown with -q:\n{out}");
     assert!(out.contains("warning:") && out.contains("not on any branch or tag"), "warning missing with -q:\n{out}");
 }
+
+// ---------- follow-ups ----------
+
+/// `spm gc` removes from the store what the kept projects' lockfiles don't use.
+#[test]
+fn gc_keeps_only_what_the_kept_projects_use() {
+    let w = World::new();
+    for name in ["one", "two"] {
+        let r = w.repo("acme", name);
+        r.write("src/X.sol", &sol("contract X {}"));
+        r.commit(name);
+    }
+    let a = w.project("a");
+    a.spm(&["add", "acme/one"]).ok();
+    let b = w.project("b");
+    b.spm(&["add", "acme/two"]).ok();
+    let store = w.store("default");
+    let has = |repo: &str| store.join("pristine/github/acme").join(repo).exists() && store.join("git/acme").join(format!("{repo}.git")).exists();
+    assert!(has("one") && has("two"));
+
+    // Keeping both: nothing either uses goes.
+    let b_path = b.dir.display().to_string();
+    a.spm(&["gc", "--keep", &b_path]).ok();
+    assert!(has("one") && has("two"));
+
+    // Keeping only `a`: `two` goes from every part of the store.
+    let out = a.spm(&["gc"]).ok();
+    assert!(out.contains("removed 1 package version(s) and 1 repository cache(s)"), "{out}");
+    assert!(has("one"));
+    assert!(!store.join("pristine/github/acme/two").exists() && !store.join("git/acme/two.git").exists());
+    let installed: Vec<_> = std::fs::read_dir(store.join("installed")).unwrap().flatten().collect();
+    assert_eq!(installed.len(), 1, "only `one`'s built tree is left");
+
+    // `a` still installs from what's left; `b` fetches again.
+    std::fs::remove_dir_all(a.dir.join("lib")).unwrap();
+    a.spm(&["install"]).ok();
+    std::fs::remove_dir_all(b.dir.join("lib")).unwrap();
+    b.spm(&["install"]).ok();
+}
+
+/// A second spm process waits for the first to finish with the store instead of racing it.
+#[test]
+fn a_second_process_waits_for_the_store_lock() {
+    let w = World::new();
+    let r = w.repo("acme", "one");
+    r.write("src/X.sol", &sol("contract X {}"));
+    r.commit("one");
+    let p = w.project("p");
+    p.spm(&["add", "acme/one"]).ok();
+    std::fs::remove_dir_all(p.dir.join("lib")).unwrap();
+
+    // Hold the store's lock as another spm process would.
+    let lock = std::fs::OpenOptions::new().read(true).write(true).open(w.store("default").join(".lock")).unwrap();
+    lock.lock().unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_spm"));
+    cmd.current_dir(&p.dir).arg("install").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    w.env(&mut cmd);
+    cmd.env("SPM_HOME", w.store("default"));
+    let mut child = cmd.spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(child.try_wait().unwrap().is_none(), "spm ran while the store was locked");
+    assert!(!p.dir.join("lib/github").exists());
+    lock.unlock().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("waiting for another spm process"), "{text}");
+    assert!(p.dir.join("lib/github/acme/one").exists());
+}
+
+/// `--release` is gone (it silently behaved like `--tag`).
+#[test]
+fn release_flag_is_rejected() {
+    let w = World::new();
+    let p = w.project("p");
+    let out = p.spm(&["add", "acme/x", "--release", "v1"]).err();
+    assert!(out.contains("unexpected argument '--release'"), "{out}");
+}

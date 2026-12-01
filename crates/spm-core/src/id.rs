@@ -11,8 +11,16 @@ pub enum PackageId {
 }
 
 impl PackageId {
-    pub fn github(org: &str, repo: &str, commit: &str) -> Self {
-        Self::Github { org: org.to_lowercase(), repo: repo.to_lowercase(), commit: commit.to_lowercase() }
+    /// A GitHub package. `commit` must be a full 40-character SHA; names are lowercased.
+    pub fn github(org: &str, repo: &str, commit: &str) -> Result<Self> {
+        let valid_name = |s: &str| !s.is_empty() && !s.contains('/') && !s.contains('@') && s != "." && s != "..";
+        if !valid_name(org) || !valid_name(repo) {
+            bail!("invalid GitHub repository `{org}/{repo}`");
+        }
+        if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("`{org}/{repo}`: a commit must be a full 40-character SHA, got `{commit}`");
+        }
+        Ok(Self::Github { org: org.to_lowercase(), repo: repo.to_lowercase(), commit: commit.to_lowercase() })
     }
 
     pub fn npm(name: &str, version: &str) -> Self {
@@ -66,10 +74,7 @@ impl std::str::FromStr for PackageId {
         let (name, ver) = s.rsplit_once('@').with_context(|| format!("package id without version: {s}"))?;
         if let Some(rest) = name.strip_prefix("github/") {
             let (org, repo) = rest.split_once('/').with_context(|| format!("bad github id: {s}"))?;
-            if ver.len() != 40 || !ver.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!("github id needs a full 40-char commit: {s}");
-            }
-            Ok(Self::github(org, repo, ver))
+            Self::github(org, repo, ver)
         } else if let Some(n) = name.strip_prefix("npm/") {
             Ok(Self::npm(n, ver))
         } else {
@@ -142,7 +147,7 @@ mod tests {
 
     #[test]
     fn github_roundtrip_and_dir() {
-        let id = PackageId::github("OpenZeppelin", "openzeppelin-contracts", SHA);
+        let id = PackageId::github("OpenZeppelin", "openzeppelin-contracts", SHA).unwrap();
         assert_eq!(id.to_string(), format!("github/openzeppelin/openzeppelin-contracts@{SHA}"));
         assert_eq!(id.dir(), "github/openzeppelin/openzeppelin-contracts/dbb6104ce834");
         assert_eq!(id.to_string().parse::<PackageId>().unwrap(), id);
@@ -161,5 +166,33 @@ mod tests {
     #[test]
     fn rejects_short_commit() {
         assert!("github/a/b@abc".parse::<PackageId>().is_err());
+        // The constructor validates too, so a folder name (which slices the commit) never panics.
+        assert!(PackageId::github("a", "b", "abc").is_err());
+        assert!(PackageId::github("a", "b", &"g".repeat(40)).is_err());
+        assert!(PackageId::github("a/x", "b", SHA).is_err());
+    }
+
+    #[test]
+    fn claims_merge_one_commit_under_two_names() {
+        let mut c = Claims::default();
+        let first = c.claim(PackageId::github("marsfoundation", "x", SHA).unwrap());
+        let again = c.claim(PackageId::github("sparkdotfi", "x", SHA).unwrap());
+        assert_eq!(first, again);
+        assert_eq!(again.name(), "github/marsfoundation/x");
+    }
+}
+
+/// Merges packages by commit: a commit identifies the same code under any repository name (a
+/// renamed or transferred repository, a mirror), so the first name a commit is claimed under wins.
+#[derive(Clone, Debug, Default)]
+pub struct Claims(std::collections::BTreeMap<String, PackageId>);
+
+impl Claims {
+    /// The id to use for `id`: the first one claimed for its commit (npm ids are returned as is).
+    pub fn claim(&mut self, id: PackageId) -> PackageId {
+        match &id {
+            PackageId::Github { commit, .. } => self.0.entry(commit.clone()).or_insert(id).clone(),
+            PackageId::Npm { .. } => id,
+        }
     }
 }

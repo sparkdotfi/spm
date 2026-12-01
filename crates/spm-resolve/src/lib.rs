@@ -18,7 +18,8 @@ mod npm;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use spm_core::{DepSpec, LockedPackage, Lockfile, Manifest, PackageId, Phantom, Target, Unresolved, UnresolvedReason, is_excluded};
+use spm_core::lock::DirectDep;
+use spm_core::{Claims, DepSpec, LockedPackage, Lockfile, Manifest, PackageId, Phantom, Target, Unresolved, UnresolvedReason, is_excluded};
 use spm_source::git::Reachability;
 use spm_store::Store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -49,8 +50,8 @@ pub struct Resolver<'a> {
     forge: forge::Forge,
     npm: npm::Npm,
     direct: BTreeSet<PackageId>,
-    /// GitHub commit -> the package id it was first claimed as (see [`Resolver::claim`]).
-    by_commit: BTreeMap<String, PackageId>,
+    /// The name each GitHub commit was first claimed under (see [`Resolver::claim`]).
+    claims: Claims,
     /// Per-package file resolutions (loaded from / saved to the store).
     cache: BTreeMap<PackageId, BTreeMap<String, FileRes>>,
     dirty: BTreeSet<PackageId>,
@@ -64,7 +65,7 @@ impl<'a> Resolver<'a> {
             forge: forge::Forge::new(store.root.join("forge-home")),
             npm: npm::Npm::default(),
             direct: BTreeSet::new(),
-            by_commit: BTreeMap::new(),
+            claims: Claims::default(),
             cache: BTreeMap::new(),
             dirty: BTreeSet::new(),
             views: BTreeMap::new(),
@@ -90,10 +91,7 @@ impl<'a> Resolver<'a> {
     /// This merges renamed or transferred repositories (`marsfoundation/x` vs `sparkdotfi/x`)
     /// without asking GitHub.
     pub fn claim(&mut self, id: PackageId) -> PackageId {
-        match &id {
-            PackageId::Github { commit, .. } => self.by_commit.entry(commit.clone()).or_insert(id).clone(),
-            PackageId::Npm { .. } => id,
-        }
+        self.claims.claim(id)
     }
 
     fn check_all_reachable(&self, ids: &[PackageId]) -> BTreeMap<PackageId, Result<Reachability>> {
@@ -240,16 +238,30 @@ impl<'a> Resolver<'a> {
     /// Resolutions already in `previous` are kept as they are; with `update`, direct dependencies
     /// are re-resolved from their requests.
     pub fn lock(&mut self, manifest: &Manifest, previous: Option<&Lockfile>, update: bool) -> Result<Lockfile> {
-        let mut lock = Lockfile::new();
         for p in previous.map(|p| p.packages.as_slice()).unwrap_or_default() {
             self.claim(p.id.clone());
         }
-        // Direct dependencies that need resolving: GitHub refs in parallel (network-bound).
-        let todo: Vec<(&String, &DepSpec)> = manifest
-            .dependencies
-            .iter()
-            .filter(|(k, s)| previous.and_then(|p| p.direct.get(*k)).filter(|d| !update && &d.requested == *s).is_none())
-            .collect();
+        let mut lock = Lockfile::new();
+        lock.direct = self.resolve_direct(manifest, previous, update)?;
+        self.direct = lock.direct.values().map(|d| d.package.clone()).collect();
+        let reached = self.walk_files(previous)?;
+        let to_check: Vec<PackageId> =
+            reached.keys().filter(|id| id.is_github() && previous.and_then(|p| p.get(id)).is_none()).cloned().collect();
+        let mut reach = self.check_all_reachable(&to_check);
+        for (id, a) in reached {
+            let reach = reach.remove(&id);
+            lock.packages.push(self.assemble(id, a, previous, reach)?);
+        }
+        lock.packages.sort_by(|a, b| a.id.cmp(&b.id));
+        lock.validate()?;
+        Ok(lock)
+    }
+
+    /// Step 1: each manifest dependency -> its package. Unchanged requests reuse `previous`;
+    /// GitHub refs resolve in parallel (network-bound).
+    fn resolve_direct(&mut self, manifest: &Manifest, previous: Option<&Lockfile>, update: bool) -> Result<BTreeMap<String, DirectDep>> {
+        let reuse = |key: &String, spec: &DepSpec| previous.and_then(|p| p.direct.get(key)).filter(|d| !update && &d.requested == spec);
+        let todo: Vec<(&String, &DepSpec)> = manifest.dependencies.iter().filter(|(k, s)| reuse(k, s).is_none()).collect();
         for (k, s) in &todo {
             tracing::info!("resolving {k} ({})", s.requested());
         }
@@ -262,9 +274,9 @@ impl<'a> Resolver<'a> {
                 .collect();
             hs.into_iter().map(|(k, h)| (k, h.join().expect("resolver thread panicked"))).collect()
         });
+        let mut direct = BTreeMap::new();
         for (key, spec) in &manifest.dependencies {
-            let reuse = previous.and_then(|p| p.direct.get(key)).filter(|d| !update && &d.requested == spec);
-            let id = match reuse {
+            let id = match reuse(key, spec) {
                 Some(d) => d.package.clone(),
                 None => match resolved.remove(key) {
                     Some(r) => r?,
@@ -275,50 +287,45 @@ impl<'a> Resolver<'a> {
             if claimed != id {
                 tracing::info!("note: `{key}` is the same commit as {claimed}; using that name");
             }
-            let id = claimed;
-            lock.direct.insert(key.clone(), spm_core::lock::DirectDep { package: id, requested: spec.clone() });
+            direct.insert(key.clone(), DirectDep { package: claimed, requested: spec.clone() });
         }
-        self.direct = lock.direct.values().map(|d| d.package.clone()).collect();
+        Ok(direct)
+    }
 
-        // Walk the file graph.
+    /// Step 2: walk the file graph from every non-test file of the direct dependencies, resolving
+    /// each reached file once. Resolutions already in `previous` are frozen.
+    fn walk_files(&mut self, previous: Option<&Lockfile>) -> Result<BTreeMap<PackageId, Acc>> {
         let mut queue: VecDeque<(PackageId, String)> = VecDeque::new();
         for id in self.direct.clone() {
             let (pristine, _) = self.store.pristine(&id)?;
-            for f in solidity_files(&pristine) {
-                if !is_excluded(&f) {
-                    queue.push_back((id.clone(), f));
-                }
-            }
+            queue.extend(solidity_files(&pristine).into_iter().filter(|f| !is_excluded(f)).map(|f| (id.clone(), f)));
         }
         let mut seen: BTreeSet<(PackageId, String)> = BTreeSet::new();
         let mut acc: BTreeMap<PackageId, Acc> = BTreeMap::new();
-        let mut announced = BTreeSet::new();
         while let Some((id, file)) = queue.pop_front() {
             if !seen.insert((id.clone(), file.clone())) {
                 continue;
             }
-            if announced.insert(id.clone()) && previous.and_then(|p| p.get(&id)).is_none() {
+            if !acc.contains_key(&id) && previous.and_then(|p| p.get(&id)).is_none() {
                 tracing::info!("  resolving {id}");
             }
             let fr = self.resolve_file(&id, &file)?;
             let mut targets = fr.targets.clone();
-            // Resolutions already in the lockfile are frozen.
             if let Some(prev) = previous.and_then(|p| p.get(&id)).and_then(|p| p.imports.get(&file)) {
-                for (k, v) in prev {
-                    targets.insert(k.clone(), v.clone());
-                }
+                targets.extend(prev.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
+            // Order matters: the first name a commit is reached under wins (see `claim`), so the
+            // walk order is part of the result. Imports of other packages first, then local files.
+            let mut next: Vec<(PackageId, String)> = Vec::new();
             let a = acc.entry(id.clone()).or_default();
             a.unresolved.extend(fr.unresolved.iter().cloned());
             a.phantom.extend(fr.phantom.iter().cloned());
-            let mut next = Vec::new();
             for (imp, mut t) in targets {
-                t.package = self.claim(t.package.clone());
-                next.push((t.package.clone(), t.path.clone()));
-                let a = acc.get_mut(&id).unwrap();
+                t.package = self.claims.claim(t.package.clone());
                 if t.package != id {
                     a.deps.insert(t.package.clone());
                 }
+                next.push((t.package.clone(), t.path.clone()));
                 a.imports.entry(file.clone()).or_default().insert(imp, t);
             }
             next.extend(fr.local.iter().map(|l| (id.clone(), l.clone())));
@@ -330,70 +337,60 @@ impl<'a> Resolver<'a> {
             }
         }
         self.save_caches()?;
+        Ok(acc)
+    }
 
-        // The commit rule (DESIGN.md 3.2), checked in parallel: one thread per repository, since
-        // commits of the same repository share its history fetch.
-        let to_check: Vec<PackageId> = acc
-            .keys()
-            .filter(|id| id.is_github() && previous.and_then(|p| p.get(id)).is_none())
-            .cloned()
-            .collect();
-        let mut reach = self.check_all_reachable(&to_check);
-
-        // Assemble packages.
-        for (id, a) in acc {
-            let deps: Vec<PackageId> = a.deps.into_iter().collect();
-            if let Some(prev) = previous.and_then(|p| p.get(&id))
-                && prev.imports == a.imports
-                && prev.deps == deps
-            {
-                lock.packages.push(prev.clone());
-                continue;
-            }
-            // Direct dependencies must be released commits; a dependency of a dependency that
-            // isn't is accepted with a warning and recorded, since the user can't fix it short of
-            // forking it.
-            let mut unreleased = previous.and_then(|p| p.get(&id)).and_then(|p| p.unreleased.clone());
-            if unreleased.is_none()
-                && let Some(r) = reach.remove(&id)
-            {
-                let r = r.with_context(|| format!("checking {id} against the commit rule"))?;
-                if !r.released() {
-                    if self.direct.contains(&id) {
-                        anyhow::bail!("{}", r.explain(&id));
-                    }
-                    tracing::warn!("    warning: {} (a dependency of a dependency: accepted and recorded in spm.lock)", r.explain(&id));
-                    unreleased = r.unreleased();
-                }
-            }
-            let (pristine, integrity) = self.store.pristine(&id)?;
-            let mut unresolved = a.unresolved;
-            unresolved.sort();
-            unresolved.dedup();
-            for u in &unresolved {
-                tracing::warn!("    warning: unresolved import in {id}: {u}");
-            }
-            let symlinks = spm_store::symlinks(&pristine);
-            if !symlinks.is_empty() {
-                tracing::info!("    note: {id} contains {} symlinked non-Solidity file(s), not installed (listed in spm.lock)", symlinks.len());
-            }
-            let mut locked = LockedPackage {
-                id: id.clone(),
-                pristine: spm_core::tree_hash(&pristine)?,
-                installed: String::new(),
-                integrity,
-                deps,
-                unresolved,
-                unreleased,
-                symlinks,
-                phantom: a.phantom,
-                imports: a.imports,
-            };
-            locked.installed = spm_install::installed_hash(self.store, &locked)?;
-            lock.packages.push(locked);
+    /// Step 3: one package's lockfile entry. Unchanged packages are reused from `previous`;
+    /// new ones get the commit rule's verdict (`reach`), hashes and their built tree.
+    fn assemble(&mut self, id: PackageId, a: Acc, previous: Option<&Lockfile>, reach: Option<Result<Reachability>>) -> Result<LockedPackage> {
+        let deps: Vec<PackageId> = a.deps.into_iter().collect();
+        let prev = previous.and_then(|p| p.get(&id));
+        if let Some(prev) = prev
+            && prev.imports == a.imports
+            && prev.deps == deps
+        {
+            return Ok(prev.clone());
         }
-        lock.packages.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(lock)
+        // Direct dependencies must be released commits; a dependency of a dependency that isn't is
+        // accepted with a warning and recorded, since the user can't fix it short of forking it.
+        let mut unreleased = prev.and_then(|p| p.unreleased.clone());
+        if unreleased.is_none()
+            && let Some(r) = reach
+        {
+            let r = r.with_context(|| format!("checking {id} against the commit rule"))?;
+            if !r.released() {
+                if self.direct.contains(&id) {
+                    anyhow::bail!("{}", r.explain(&id));
+                }
+                tracing::warn!("    warning: {} (a dependency of a dependency: accepted and recorded in spm.lock)", r.explain(&id));
+                unreleased = r.unreleased();
+            }
+        }
+        let (pristine, integrity) = self.store.pristine(&id)?;
+        let mut unresolved = a.unresolved;
+        unresolved.sort();
+        unresolved.dedup();
+        for u in &unresolved {
+            tracing::warn!("    warning: unresolved import in {id}: {u}");
+        }
+        let symlinks = spm_store::symlinks(&pristine);
+        if !symlinks.is_empty() {
+            tracing::info!("    note: {id} contains {} symlinked non-Solidity file(s), not installed (listed in spm.lock)", symlinks.len());
+        }
+        let mut locked = LockedPackage {
+            id,
+            pristine: spm_core::tree_hash(&pristine)?,
+            installed: String::new(),
+            integrity,
+            deps,
+            unresolved,
+            unreleased,
+            symlinks,
+            phantom: a.phantom,
+            imports: a.imports,
+        };
+        locked.installed = spm_install::installed_hash(self.store, &locked)?;
+        Ok(locked)
     }
 }
 
@@ -418,10 +415,10 @@ fn resolve_github_spec(store: &Store, key: &str, spec: &DepSpec) -> Result<Packa
     let gh = spec.github.as_deref().context("not a GitHub dependency")?;
     let (org, repo) = spm_source::github::parse_url(gh, None)
         .or_else(|_| gh.split_once('/').map(|(o, r)| (o.to_string(), r.to_string())).context("expected org/repo"))?;
-    let tag = spec.tag.as_deref().or(spec.release.as_deref());
+    let tag = spec.tag.as_deref();
     let (sha, _) = store.resolve_github_ref(&org, &repo, tag, spec.commit.as_deref())?;
     anyhow::ensure!(sha.len() == 40, "commit must be a full 40-character SHA: {sha}");
-    Ok(PackageId::github(&org, &repo, &sha))
+    PackageId::github(&org, &repo, &sha)
 }
 
 /// Every `.sol` file under `dir`, relative and `/`-separated, sorted.

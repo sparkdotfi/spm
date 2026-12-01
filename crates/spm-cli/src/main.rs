@@ -32,10 +32,8 @@ enum Cmd {
         /// Manifest key (defaults to the repository or package name).
         #[arg(long)]
         name: Option<String>,
-        #[arg(long, conflicts_with_all = ["release", "commit", "version"])]
-        tag: Option<String>,
         #[arg(long, conflicts_with_all = ["commit", "version"])]
-        release: Option<String>,
+        tag: Option<String>,
         #[arg(long, conflicts_with = "version")]
         commit: Option<String>,
         /// npm version or range.
@@ -61,6 +59,13 @@ enum Cmd {
         /// Re-hash every installed package instead of trusting the install state.
         #[arg(long)]
         deep: bool,
+    },
+    /// Remove from the store (~/.spm) everything this project's spm.lock, and those of any --keep
+    /// projects, don't use.
+    Gc {
+        /// Also keep what this project's spm.lock uses (repeatable).
+        #[arg(long)]
+        keep: Vec<PathBuf>,
     },
     /// Convert a submodule + remappings project: write spm.toml/spm.lock, install, and report
     /// (or with --apply, rewrite) the project's imports.
@@ -113,10 +118,9 @@ fn run() -> Result<()> {
     .canonicalize()?;
     let store = Store::open()?;
     match cli.cmd {
-        Cmd::Add { source, name, tag, release, commit, version } => {
+        Cmd::Add { source, name, tag, commit, version } => {
             let (key, mut spec) = parse_source(&source)?;
             spec.tag = tag;
-            spec.release = release;
             spec.commit = commit;
             if version.is_some() {
                 spec.version = version;
@@ -168,6 +172,20 @@ fn run() -> Result<()> {
                 bail!("{} problem(s) found", r.problems.len());
             }
             println!("ok");
+        }
+        Cmd::Gc { keep } => {
+            let mut projects = vec![root.clone()];
+            for k in keep {
+                projects.push(k.canonicalize().with_context(|| format!("--keep {}", k.display()))?);
+            }
+            let r = spm::gc(&store, &projects)?;
+            println!(
+                "removed {} package version(s) and {} repository cache(s) from {}, freed {:.1} MB",
+                r.packages,
+                r.repositories,
+                store.root.display(),
+                r.bytes as f64 / 1e6
+            );
         }
         Cmd::Migrate { apply } => {
             let r = spm::migrate(&store, &root, apply)?;

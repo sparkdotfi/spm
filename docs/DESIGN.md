@@ -46,7 +46,6 @@ A package's identity is its source plus an exact version. Names are not deduplic
 |---|---|
 | GitHub, no ref | the commit at the tip of the default branch |
 | GitHub, `tag = "v5.0.2"` | the commit the tag points to (annotated tags are peeled) |
-| GitHub, `release = "v5.0.2"` | the commit of the release's tag; fails if no published Release exists |
 | GitHub, `commit = "<sha>"` | that commit, after the checks in §3.2 |
 | npm, no version | the `latest` dist-tag |
 | npm, `version = "5.0.2"` | that exact version |
@@ -216,18 +215,20 @@ The hash is always computed over the **extracted tree**, never over the archive 
   - Never symlinks: a symlinked folder would break the `../` structure for IDEs.
   - Never hardlinks: editing a file in `lib/` would silently corrupt the store.
 - `pristine` is verified after every download, and `installed` after every rewrite. A mismatch is a hard error.
+- One process uses a store at a time: `spm` takes an exclusive lock on `$SPM_HOME/.lock`, and a second process waits (with a message) instead of racing it.
+- `spm.lock` is validated on load and when written: two packages may never share an installed folder (two commits of one repository sharing their first 12 characters). That is a hard error, never a silent overwrite.
 
 ## 10. CLI
 
 | Command | Purpose |
 |---|---|
-| `spm add <source> [--tag|--release|--commit|--version]` | resolve, lock and install a direct dependency |
+| `spm add <source> [--tag|--commit|--version]` | resolve, lock and install a direct dependency (`release` was removed: checking that a GitHub Release exists needs the GitHub API, and silently treating it as a tag was misleading) |
 | `spm remove <name>` | drop a direct dependency, then prune whatever is no longer needed |
 | `spm update [name]` | re-resolve direct dependencies to their requested refs (or the new default-branch tip), and **point the project's imports at the new versions**: same path, new folder, same import style. Files that no longer exist in the new version are reported and left alone. `remove` reports imports into the removed package. |
 | `spm install` | rebuild `lib/` from the lockfile; never resolves |
 | `spm tree` | print the dependency graph |
 | `spm why <package-id>` | show the dependency chain that requires a package |
-| `spm gc` | prune unused entries from the global store |
+| `spm gc [--keep <project>...]` | remove from the store everything not used by this project's `spm.lock` or the `--keep` projects' (pristine and built trees, views, caches, and git caches of unused repositories) |
 | `spm check` | verify the project rules (§4) and, after a build, that metadata contains no remappings |
 | `spm migrate` | turn a submodule-plus-remappings project into `spm.toml`/`spm.lock`, and report (not rewrite) the user imports that must change |
 

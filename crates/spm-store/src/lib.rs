@@ -19,6 +19,8 @@ use std::sync::Mutex;
 
 pub struct Store {
     pub root: PathBuf,
+    /// Exclusive lock on the store, held for the life of this `Store` (see [`Store::open`]).
+    _lock: std::fs::File,
     /// Local checkouts of GitHub commits (e.g. a migrating project's submodules), by commit.
     local: Mutex<BTreeMap<String, LocalSource>>,
 }
@@ -57,7 +59,26 @@ impl Store {
             }
         };
         std::fs::create_dir_all(&root)?;
-        Ok(Self { root, local: Mutex::new(BTreeMap::new()) })
+        let lock = Self::lock(&root)?;
+        Ok(Self { root, _lock: lock, local: Mutex::new(BTreeMap::new()) })
+    }
+
+    /// One process at a time uses a store: the store is written in place (pristine trees, views,
+    /// caches), and a concurrent `spm` could delete or rename what another is reading. A second
+    /// process waits for the first to finish. Open one `Store` per process: a second `open` in the
+    /// same process would wait forever.
+    fn lock(root: &Path) -> Result<std::fs::File> {
+        let path = root.join(".lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                tracing::warn!("waiting for another spm process to finish with the store at {}", root.display());
+                file.lock().with_context(|| format!("locking {}", path.display()))?;
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", path.display())),
+        }
+        Ok(file)
     }
 
     pub fn repo(&self, org: &str, repo: &str) -> Result<Repo> {
@@ -184,7 +205,7 @@ impl Store {
             };
             match spm_source::github::parse_url(url, Some((org, repo))) {
                 Ok((o, r)) => {
-                    meta.mounts.push(Mount { path: l.path.clone(), id: PackageId::github(&o, &r, &l.commit) });
+                    meta.mounts.push(Mount { path: l.path.clone(), id: PackageId::github(&o, &r, &l.commit)? });
                 }
                 Err(e) => meta.skipped.push(format!("{}: {e}", l.path)),
             }
