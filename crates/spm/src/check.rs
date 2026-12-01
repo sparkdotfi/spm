@@ -15,6 +15,10 @@ pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<usize> {
     let _ = Manifest::load(root)?;
     let lock = Lockfile::load(root)?.ok_or_else(|| anyhow::anyhow!("no spm.lock"))?;
 
+    for p in lock.packages.iter().filter(|p| p.unreleased.is_some()) {
+        println!("warning: {} is pinned to an unreleased commit (accepted with --allow-unreleased-transitive)", p.id);
+    }
+
     // foundry.toml / remappings.txt.
     if root.join("remappings.txt").exists() {
         bad("remappings.txt exists; delete it".into());

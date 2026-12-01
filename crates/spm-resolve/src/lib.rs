@@ -35,12 +35,16 @@ pub struct Resolver<'a> {
     npm: npm::Npm,
     /// Print progress to stderr.
     pub verbose: bool,
+    /// Accept transitive dependencies pinned to commits that are on no tag or default branch
+    /// (recorded in the lockfile). Direct dependencies are always held to the rule.
+    pub allow_unreleased_transitive: bool,
+    direct: BTreeSet<PackageId>,
 }
 
 impl<'a> Resolver<'a> {
     pub fn new(store: &'a Store) -> Self {
         forge::isolate_environment(store);
-        Self { store, forge: forge::Forge::default(), npm: npm::Npm::default(), verbose: true }
+        Self { store, forge: forge::Forge::default(), npm: npm::Npm::default(), verbose: true, allow_unreleased_transitive: false, direct: BTreeSet::new() }
     }
 
     fn log(&self, msg: impl AsRef<str>) {
@@ -167,6 +171,7 @@ impl<'a> Resolver<'a> {
             };
             lock.direct.insert(key.clone(), spm_core::lock::DirectDep { package: id, requested });
         }
+        self.direct = lock.direct.values().map(|d| d.package.clone()).collect();
         let mut queue: VecDeque<PackageId> = lock.direct.values().map(|d| d.package.clone()).collect();
         let mut seen = BTreeSet::new();
         while let Some(id) = queue.pop_front() {
@@ -186,8 +191,16 @@ impl<'a> Resolver<'a> {
 
     fn lock_package(&mut self, id: &PackageId) -> Result<LockedPackage> {
         self.log(format!("  locking {id}"));
-        if id.is_github() {
-            self.store.check_reachable(id)?;
+        let mut unreleased = None;
+        if id.is_github()
+            && let Err(e) = self.store.check_reachable(id)
+        {
+            if !self.allow_unreleased_transitive || self.direct.contains(id) {
+                let hint = if self.direct.contains(id) { "" } else { " (a dependency of a dependency: pass --allow-unreleased-transitive to accept and record it)" };
+                return Err(e.context(format!("commit rule{hint}")));
+            }
+            self.log(format!("    warning: accepting unreleased commit: {e}"));
+            unreleased = Some(format!("{e:#}"));
         }
         let res = self.resolve_package(id)?;
         let (pristine, integrity) = self.store.pristine(id)?;
@@ -198,6 +211,7 @@ impl<'a> Resolver<'a> {
             integrity,
             deps: res.deps.into_iter().collect(),
             unresolved: res.unresolved,
+            unreleased,
             phantom: res.phantom,
             imports: res.imports,
         };

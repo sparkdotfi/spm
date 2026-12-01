@@ -17,6 +17,10 @@ struct Cli {
     /// Project root (default: current directory).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
+    /// Accept dependencies of dependencies pinned to commits on no tag or default branch
+    /// (recorded in spm.lock). Direct dependencies always follow the rule.
+    #[arg(long, global = true)]
+    allow_unreleased_transitive: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -83,6 +87,7 @@ fn run() -> Result<()> {
     }
     .canonicalize()?;
     let store = Store::open()?;
+    ALLOW_UNRELEASED.store(cli.allow_unreleased_transitive, std::sync::atomic::Ordering::Relaxed);
     match cli.cmd {
         Cmd::Add { source, name, tag, release, commit, version } => {
             let (key, mut spec) = parse_source(&source)?;
@@ -151,9 +156,12 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+static ALLOW_UNRELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn relock_and_install(store: &Store, root: &std::path::Path, manifest: &Manifest, update: bool) -> Result<()> {
     let previous = Lockfile::load(root)?;
     let mut r = Resolver::new(store);
+    r.allow_unreleased_transitive = ALLOW_UNRELEASED.load(std::sync::atomic::Ordering::Relaxed);
     let lock = r.lock(manifest, previous.as_ref(), update)?;
     lock.save(root)?;
     spm_resolve::install::install(store, root, &lock, true)?;

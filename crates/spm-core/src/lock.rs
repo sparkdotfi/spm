@@ -45,6 +45,10 @@ pub struct LockedPackage {
     /// Imports that could not be resolved: `file: "import"`. Left untouched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved: Vec<String>,
+    /// Set when the commit is not reachable from a tag or the default branch of its repository and
+    /// was accepted anyway (`--allow-unreleased-transitive`, transitive dependencies only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreleased: Option<String>,
     /// Undeclared npm dependencies resolved the way npm's hoisted node_modules would.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phantom: Vec<String>,
