@@ -130,6 +130,18 @@ Validation: built with the resolution of the forge version each project's CI pin
 | Option A after aligning pins (see below) | 26 packages, **0 errors** | 32 packages, **0 errors** |
 | Bytecode vs the CI build (deployable contracts) | 42 of 43 identical | 13 of 17 identical |
 
+### Cross-check against a real `forge build`
+
+Real forge binaries were run at each project's CI version (`forge build --skip test --skip script`):
+- `diamond-pau` with v1.7.1, compared against its `spm`-layout build;
+- `spark-spells` with v1.5.1, likewise.
+
+**All 57 deployable `src/` contracts have identical bytecode** once metadata is masked (`research/repo-survey/forge_vs_tree.py`):
+- 56 match after stripping the trailing CBOR.
+- `PAUFactory` embeds 6 child contracts' creation code, each with its own metadata hash. It matches once those hashes are masked too.
+
+The forge artifacts embed **49** (`diamond-pau`) and **60** (`spark-spells`) remappings in every contract's metadata, against the 5 and 4 the projects declare. The `spm` builds embed none.
+
 ### F9. Current forge already breaks both projects, with exactly option A's errors
 
 The errors under option A are the same ones current forge produces:
