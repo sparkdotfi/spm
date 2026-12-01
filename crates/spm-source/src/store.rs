@@ -77,21 +77,13 @@ impl Store {
         Ok((sha, refs))
     }
 
-    /// Enforce DESIGN.md 3.2: the commit must be reachable from a tag or the default branch.
-    pub fn check_reachable(&self, id: &PackageId) -> Result<Reachability> {
+    /// How a commit stands against the commit rule (DESIGN.md 3.2). Errors are failures to find
+    /// out (network, git); whether an unreleased commit is acceptable is the caller's decision.
+    pub fn reachability(&self, id: &PackageId) -> Result<Reachability> {
         let PackageId::Github { org, repo, commit } = id else { return Ok(Reachability::Tag("npm".into())) };
         let r = self.repo(org, repo)?;
         let refs = r.remote_refs()?;
-        let reach = r.reachability(commit, &refs)?;
-        match &reach {
-            Reachability::DefaultBranch(_) | Reachability::Tag(_) => Ok(reach),
-            Reachability::OtherBranch(b) => {
-                bail!("{id}: commit is only on branch `{b}`, not on the default branch or a tag; pin a released commit")
-            }
-            Reachability::Unreachable => {
-                bail!("{id}: commit is not on any branch or tag of {org}/{repo} (fork network or deleted branch)")
-            }
-        }
+        r.reachability(commit, &refs)
     }
 
     /// Register a local checkout of a GitHub commit. Its objects supply the pristine tree and the
@@ -133,6 +125,13 @@ impl Store {
                 std::fs::write(&integrity_file, &integ)?;
                 integrity = Some(integ);
             }
+        }
+        // Symlinks are not installed (DESIGN.md non-goals). One that could hide Solidity code (a
+        // `.sol` file or a directory) would leave the package incomplete, so it is an error; other
+        // symlinked files are listed in the lockfile (see `symlinks`).
+        if let Some(link) = symlinks(&tmp).into_iter().find(|l| l.ends_with(".sol") || tmp.join(l).is_dir()) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            bail!("{id}: `{link}` is a symlink to Solidity code or a directory; packages containing such symlinks are not supported");
         }
         std::fs::create_dir_all(dir.parent().unwrap())?;
         std::fs::rename(&tmp, &dir)?;
@@ -211,6 +210,18 @@ impl Store {
             return Ok((pkg, rest));
         }
     }
+}
+
+/// Every symlink under `dir`, as sorted relative paths. Symlinks are never installed.
+pub fn symlinks(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.path_is_symlink())
+        .map(|e| e.path().strip_prefix(dir).unwrap_or(e.path()).display().to_string())
+        .collect();
+    v.sort();
+    v
 }
 
 fn tmp_sibling(dir: &Path) -> PathBuf {

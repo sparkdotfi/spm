@@ -373,3 +373,161 @@ fn same_manifest_with_fresh_stores_gives_identical_lockfiles() {
     b.spm_with(&["update"], "two").ok();
     assert_eq!(a.read("spm.lock"), b.read("spm.lock"));
 }
+
+// ---------- Phase 2 regression tests ----------
+
+/// Bug 5: forge's config must see only the package's own files, never the user's environment or
+/// global `~/.foundry/foundry.toml`, and spm must not modify its own environment to achieve that.
+#[test]
+fn forge_resolution_ignores_foundry_env_and_global_config() {
+    let w = World::new();
+    lib(&w);
+    let clean = w.project("clean");
+    clean.spm_with(&["add", "acme/lib", "--tag", "v1"], "a").ok();
+
+    // Both would redirect `base/` away from `lib/base/src/` if forge saw them.
+    let global = w.home().join(".foundry");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(global.join("foundry.toml"), "[profile.default]\nremappings = [\"base/=lib/base/\"]\n").unwrap();
+    let hostile = w.project("hostile");
+    hostile
+        .spm_env(
+            &["add", "acme/lib", "--tag", "v1"],
+            "b",
+            &[("FOUNDRY_REMAPPINGS", "base/=lib/base/"), ("DAPP_REMAPPINGS", "base/=lib/base/"), ("FOUNDRY_PROFILE", "other")],
+        )
+        .ok();
+    assert_eq!(clean.read("spm.lock"), hostile.read("spm.lock"));
+}
+
+/// Bug 1: `spm check` must scan the source folders `foundry.toml` sets, not only `src/`.
+#[test]
+fn check_scans_the_folders_foundry_toml_sets() {
+    let w = World::new();
+    let r = w.repo("acme", "fs");
+    r.write("src/T.sol", &sol("contract T {}"));
+    r.commit("fs");
+    let p = w.project("p");
+    p.spm(&["add", "acme/fs"]).ok();
+    p.write(
+        "foundry.toml",
+        "[profile.default]\nsrc = \"contracts\"\ntest = \"tests\"\nauto_detect_remappings = false\nsolc = \"0.8.30\"\nevm_version = \"cancun\"\n",
+    );
+    p.write("contracts/C.sol", &sol("import \"fs/T.sol\";\n\ncontract C {}"));
+    p.write("tests/C.t.sol", &sol("import \"forge-std/Test.sol\";"));
+    let out = p.spm(&["check"]).err();
+    assert!(out.contains("contracts/C.sol: import \"fs/T.sol\" is not relative"), "{out}");
+    assert!(out.contains("tests/C.t.sol: import \"forge-std/Test.sol\" is not relative"), "{out}");
+}
+
+/// Bug 2: a package containing a symlink must fail loudly, not install without the linked file.
+#[test]
+fn packages_with_symlinks_are_rejected() {
+    let w = World::new();
+    let r = w.repo("acme", "linky");
+    r.write("src/Real.sol", &sol("contract Real {}"));
+    std::os::unix::fs::symlink("Real.sol", r.dir.join("src/Alias.sol")).unwrap();
+    r.commit("with a symlink");
+    let p = w.project("p");
+    let out = p.spm(&["add", "acme/linky"]).err();
+    assert!(out.contains("`src/Alias.sol` is a symlink"), "{out}");
+    assert!(!p.dir.join("spm.lock").exists());
+}
+
+/// Bug 4: the lockfile keeps each direct dependency's request field by field; only a changed
+/// request (not how it is displayed) re-resolves it.
+#[test]
+fn direct_requests_are_stored_structurally_and_only_changes_re_resolve() {
+    let w = World::new();
+    let r = w.repo("acme", "fs");
+    r.write("src/T.sol", &sol("contract T {}"));
+    r.commit("v1");
+    r.tag("v1");
+    r.write("src/T.sol", &sol("contract T { uint x; }"));
+    r.commit("v2");
+    r.tag("v2");
+    let o = w.repo("acme", "other");
+    o.write("src/O.sol", &sol("contract O {}"));
+    o.commit("other");
+
+    let p = w.project("p");
+    p.spm(&["add", "acme/fs", "--tag", "v1"]).ok();
+    let lock = p.read("spm.lock");
+    assert!(lock.contains("[direct.fs.requested]\ngithub = \"acme/fs\"\ntag = \"v1\""), "{lock}");
+
+    // Unchanged request: reused, not resolved again.
+    let out = p.spm(&["add", "acme/other"]).ok();
+    assert!(!out.contains("resolving fs"), "{out}");
+
+    // Changed request: resolved again.
+    p.write("spm.toml", &p.read("spm.toml").replace("tag = \"v1\"", "tag = \"v2\""));
+    let out = p.spm(&["remove", "other"]).ok();
+    assert!(out.contains("resolving fs"), "{out}");
+    assert!(p.read("spm.lock").contains("tag = \"v2\""));
+}
+
+/// Bug 3: the lockfile records facts (structured fields), never formatted messages, so rewording
+/// spm's output can't change a lockfile. Golden file: regenerate on purpose with
+/// `SPM_UPDATE_GOLDEN=1 cargo test`.
+#[test]
+fn lockfile_structured_entries_match_the_golden_file() {
+    let w = World::new();
+    // phantom + unresolved: an npm-workspace package with an undeclared dependency and a dead import
+    w.publish_npm("bytes", "1.3.0", &[("Bytes.sol", &sol("library Bytes {}"))], &[]);
+    w.publish_npm("@oz/c", "1.2.0", &[("C.sol", &sol("contract C {}"))], &[("bytes", "^1.0.0")]);
+    let m = w.repo("acme", "mono");
+    m.write("package.json", r#"{"name":"mono","private":true,"workspaces":["packages/*"]}"#);
+    m.write("packages/b/package.json", r#"{"name":"@acme/b","devDependencies":{"@oz/c":"^1.0.0"}}"#);
+    m.write("packages/b/contracts/B.sol", &sol("import \"@oz/c/C.sol\";\nimport \"bytes/Bytes.sol\";\n\ncontract B {}"));
+    m.write("packages/b/contracts/Dead.sol", &sol("import \"nowhere/X.sol\";\n\ncontract Dead {}"));
+    m.commit("mono");
+    // unreleased: a dependency of a dependency on a deleted branch
+    let g = w.repo("acme", "ghost");
+    g.write("src/G.sol", &sol("contract G0 {}"));
+    g.commit("main");
+    g.git(&["checkout", "-q", "-b", "gone"]);
+    g.write("src/G.sol", &sol("contract G {}"));
+    let gone = g.commit("gone");
+    g.git(&["checkout", "-q", "main"]);
+    g.git(&["branch", "-q", "-D", "gone"]);
+    let t = w.repo("acme", "top");
+    t.write("foundry.toml", "[profile.default]\nremappings = [\"ghost/=lib/ghost/src/\"]\n");
+    t.write("src/T.sol", &sol("import \"ghost/G.sol\";\n\ncontract T {}"));
+    t.submodule("lib/ghost", "acme", "ghost", &gone);
+    t.commit("top");
+
+    let p = w.project("p");
+    p.spm(&["add", "acme/mono"]).ok();
+    p.spm(&["add", "acme/top"]).ok();
+    let lock = p.read("spm.lock");
+    for prose in ["deleted branch", "fork", "(via", "not on any branch", "warning"] {
+        assert!(!lock.contains(prose), "lockfile contains message text `{prose}`:\n{lock}");
+    }
+    let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/structured.lock");
+    if std::env::var_os("SPM_UPDATE_GOLDEN").is_some() {
+        std::fs::write(&golden, &lock).unwrap();
+    }
+    let expected = std::fs::read_to_string(&golden).expect("golden file; generate it with SPM_UPDATE_GOLDEN=1");
+    assert_eq!(lock, expected, "lockfile differs from tests/golden/structured.lock");
+}
+
+/// Bug 2, refined by real packages (LayerZero-v2 symlinks Move files between chains): a symlinked
+/// non-Solidity file is not installed but is listed in the lockfile, never silently dropped.
+#[test]
+fn symlinked_non_solidity_files_are_listed_not_silently_dropped() {
+    let w = World::new();
+    let r = w.repo("acme", "movey");
+    r.write("src/Real.sol", &sol("contract Real {}"));
+    r.write("aptos/dvn.move", "module dvn {}");
+    std::os::unix::fs::symlink("../aptos/dvn.move", r.dir.join("src/dvn.move")).ok();
+    std::fs::create_dir_all(r.dir.join("initia")).unwrap();
+    std::os::unix::fs::symlink("../aptos/dvn.move", r.dir.join("initia/dvn.move")).unwrap();
+    let c = r.commit("with a non-Solidity symlink");
+    let p = w.project("p");
+    p.spm(&["add", "acme/movey"]).ok();
+    let lock = p.read("spm.lock");
+    assert!(lock.contains("symlinks = [\n    \"initia/dvn.move\",\n    \"src/dvn.move\",\n]"), "{lock}");
+    let dir = p.dir.join(Repo::lib_dir("acme", "movey", &c));
+    assert!(dir.join("src/Real.sol").is_file());
+    assert!(!dir.join("initia/dvn.move").exists());
+}

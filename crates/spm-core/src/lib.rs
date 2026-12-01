@@ -8,7 +8,7 @@ pub mod manifest;
 
 pub use hash::tree_hash;
 pub use id::{PackageId, Target};
-pub use lock::{LockedPackage, Lockfile};
+pub use lock::{LockedPackage, Lockfile, Phantom, Unreleased, UnreleasedReason, Unresolved, UnresolvedReason};
 pub use manifest::{DepSpec, Manifest};
 
 /// Major version of spm. Part of the lockfile: changing the rewrite algorithm is a major bump.

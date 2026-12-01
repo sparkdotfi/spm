@@ -100,7 +100,15 @@ pub fn fetch_tarball(url: &str, integrity: &str, dest: &Path) -> Result<()> {
     let mut ar = tar::Archive::new(&tgz[..]);
     for entry in ar.entries()? {
         let mut entry = entry?;
-        if !entry.header().entry_type().is_file() {
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() {
+            let p = entry.path()?.display().to_string();
+            if p.ends_with(".sol") {
+                bail!("{url}: `{p}` is a symlink to Solidity code; packages containing such symlinks are not supported");
+            }
+            continue; // not installed, like symlinks in GitHub packages
+        }
+        if !kind.is_file() {
             continue;
         }
         let path = entry.path()?.into_owned();

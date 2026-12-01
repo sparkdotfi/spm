@@ -20,7 +20,7 @@ Status: draft, design agreed, no implementation yet.
 - Merging different versions of a package into one. Different commits are different packages (see §6).
 - Local-path or unpublished dependencies, and overrides that point at them.
 - Installing a subfolder of a repo. A package is always the whole repo or the whole npm tarball.
-- Git LFS and symlinks inside packages.
+- Git LFS, and symlinks inside packages: a symlinked `.sol` file or directory is an error; any other symlinked file is not installed and is listed in the lockfile (`symlinks`). LayerZero-v2, for example, symlinks Move files between chains.
 - Recovering packages whose upstream has disappeared.
 - Making dependencies' own tests and scripts compile.
 
@@ -116,7 +116,7 @@ For each package, `spm` builds a **resolution table**: import prefix → (target
 
 - **Phantom npm dependencies:** an import of an npm package that isn't declared, but that npm's shared `node_modules` would provide through a declared dependency's own dependencies, is resolved the same way, breadth-first. It is recorded as `phantom` in the lockfile and warned about (findings F12).
 
-"Emulating forge" means `spm`'s own embedded, pinned copy of forge's resolution logic, never whichever forge is installed. Forge's semantics change between releases: the same project resolves differently under forge v1.5.1, v1.7.1 and current master (findings F9). The table frozen in the lockfile is what makes the result independent of forge versions.
+"Emulating forge" means `spm`'s own embedded, pinned copy of forge's resolution logic, never whichever forge is installed. It runs in a **worker subprocess** with a cleared environment and an empty home. forge's configuration also reads the global `~/.foundry/foundry.toml` and `FOUNDRY_*`/`DAPP_*` variables (including `FOUNDRY_REMAPPINGS`), and none of those may influence a lockfile. `spm`'s own process environment is never modified. A `foundry-config` option to skip them would remove the worker; that upstream change is deferred until after the Spark team's acceptance. Forge's semantics change between releases: the same project resolves differently under forge v1.5.1, v1.7.1 and current master (findings F9). The table frozen in the lockfile is what makes the result independent of forge versions.
 
 Each resolved target becomes a package ID:
 
@@ -190,7 +190,6 @@ commit = "5f2a1b3c4d5e..."                # full 40-character SHA
 requested = { tag = "v5.0.2" }            # direct dependencies only
 pristine = "sha256-…"                     # tree hash of the extracted upstream archive
 installed = "sha256-…"                    # tree hash after rewriting
-unresolved = []
 
 [package.resolution]
 "@openzeppelin/contracts/" = { package = "github/OpenZeppelin/openzeppelin-contracts/5f2a1b3c4d5e", path = "contracts/" }

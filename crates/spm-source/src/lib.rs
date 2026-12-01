@@ -14,7 +14,6 @@ use std::process::Command;
 
 /// Run a command, returning stdout; on failure the error includes stderr.
 pub(crate) fn run(cmd: &mut Command) -> Result<Vec<u8>> {
-    cmd.env("HOME", user_home());
     let out = cmd.output().with_context(|| format!("running {cmd:?}"))?;
     if !out.status.success() {
         bail!("{cmd:?} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -27,8 +26,7 @@ pub(crate) fn http_get(url: &str) -> Result<Vec<u8>> {
     run(Command::new("curl").args(["-sSfL", "--retry", "3", url]))
 }
 
-/// The user's real home directory. `spm` points `HOME` elsewhere while it runs forge's config
-/// loading (see `spm-resolve`), but git and curl must see the real one for credentials.
+/// The user's home directory (git and curl need it for credentials and configuration).
 pub fn user_home() -> std::ffi::OsString {
-    std::env::var_os("SPM_USER_HOME").or_else(|| std::env::var_os("HOME")).unwrap_or_default()
+    std::env::var_os("HOME").unwrap_or_default()
 }

@@ -15,8 +15,10 @@ pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<usize> {
     let _ = Manifest::load(root)?;
     let lock = Lockfile::load(root)?.ok_or_else(|| anyhow::anyhow!("no spm.lock"))?;
 
-    for p in lock.packages.iter().filter(|p| p.unreleased.is_some()) {
-        println!("warning: {} is pinned to an unreleased commit (a dependency of a dependency; recorded in spm.lock)", p.id);
+    for p in &lock.packages {
+        if let Some(u) = &p.unreleased {
+            println!("warning: {} is pinned to an unreleased commit, {u} (a dependency of a dependency; recorded in spm.lock)", p.id);
+        }
     }
 
     // foundry.toml / remappings.txt.
@@ -51,8 +53,8 @@ pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<usize> {
 
     // Project imports.
     let direct: BTreeSet<String> = lock.direct.values().map(|d| format!("{LIB_DIR}/{}/", d.package.dir())).collect();
-    for dir in ["src", "test", "script"] {
-        for file in spm_resolve::solidity_files(&root.join(dir)) {
+    for dir in crate::imports::project_dirs(root) {
+        for file in spm_resolve::solidity_files(&root.join(&dir)) {
             let file = format!("{dir}/{file}");
             let src = std::fs::read_to_string(root.join(&file))?;
             let Ok(imports) = spm_rewrite::find_imports(&src) else {

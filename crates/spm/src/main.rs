@@ -70,6 +70,14 @@ enum Cmd {
 }
 
 fn main() {
+    // The isolated forge-resolution worker (see spm_resolve::serve_worker); never typed by users.
+    if std::env::args().nth(1).as_deref() == Some(spm_resolve::WORKER_ARG) {
+        if let Err(e) = spm_resolve::serve_worker() {
+            eprintln!("forge worker: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
         std::process::exit(1);

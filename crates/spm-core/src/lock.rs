@@ -25,8 +25,9 @@ pub struct Lockfile {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectDep {
     pub package: PackageId,
-    /// The request this was resolved from (`DepSpec::requested`); a changed request re-resolves.
-    pub requested: String,
+    /// The request this was resolved from, field by field. A changed request re-resolves; how a
+    /// request is displayed never matters.
+    pub requested: crate::DepSpec,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -42,16 +43,20 @@ pub struct LockedPackage {
     /// Packages this one imports from.
     #[serde(default)]
     pub deps: Vec<PackageId>,
-    /// Imports that could not be resolved: `file: "import"`. Left untouched.
+    /// Imports that could not be resolved. Left untouched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unresolved: Vec<String>,
+    pub unresolved: Vec<Unresolved>,
     /// Set when the commit is not reachable from a tag or the default branch of its repository and
     /// was accepted anyway (`--allow-unreleased-transitive`, transitive dependencies only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unreleased: Option<String>,
+    pub unreleased: Option<Unreleased>,
+    /// Symlinked non-Solidity files in the package. Symlinks are never installed; these are
+    /// listed so their absence from `lib/` is visible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symlinks: Vec<String>,
     /// Undeclared npm dependencies resolved the way npm's hoisted node_modules would.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub phantom: Vec<String>,
+    pub phantom: Vec<Phantom>,
     /// Per file, every import that is rewritten: import string -> target.
     #[serde(default)]
     pub imports: BTreeMap<String, BTreeMap<String, Target>>,
@@ -121,5 +126,75 @@ impl Lockfile {
 impl Default for Lockfile {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// Structured lockfile entries: facts only, never formatted messages, so rewording spm's output
+// never changes a lockfile.
+
+/// An import that could not be resolved; the file is installed with it untouched.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unresolved {
+    pub file: String,
+    /// Empty when the whole file could not be scanned (see `reason`).
+    pub import: String,
+    pub reason: UnresolvedReason,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnresolvedReason {
+    /// Nothing provides the imported file.
+    NotFound,
+    /// An import path contains an escape sequence, which spm doesn't decode.
+    EscapedPath,
+}
+
+/// An import of an npm package that isn't declared, resolved the way npm's hoisted
+/// `node_modules` would provide it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Phantom {
+    pub file: String,
+    pub import: String,
+    /// The package that provides the import.
+    pub provider: PackageId,
+    /// The declared dependency it was found through.
+    pub via: PackageId,
+}
+
+/// Why a commit is not "released" (reachable from a tag or the default branch).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Unreleased {
+    pub reason: UnreleasedReason,
+    /// For `other-branch`: the branch the commit is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnreleasedReason {
+    /// Only on a branch other than the default one.
+    OtherBranch,
+    /// On no branch or tag (a deleted branch, or a commit from a fork).
+    NoBranchOrTag,
+}
+
+impl std::fmt::Display for Unresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.reason {
+            UnresolvedReason::NotFound => write!(f, "{}: \"{}\"", self.file, self.import),
+            UnresolvedReason::EscapedPath => write!(f, "{}: an import path contains an escape sequence", self.file),
+        }
+    }
+}
+
+impl std::fmt::Display for Unreleased {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.reason, &self.branch) {
+            (UnreleasedReason::OtherBranch, Some(b)) => write!(f, "only on branch `{b}`"),
+            (UnreleasedReason::OtherBranch, None) => write!(f, "only on a non-default branch"),
+            (UnreleasedReason::NoBranchOrTag, _) => write!(f, "not on any branch or tag"),
+        }
     }
 }

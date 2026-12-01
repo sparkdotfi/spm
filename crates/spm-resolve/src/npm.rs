@@ -12,7 +12,7 @@ pub struct Npm {
     selected: HashMap<(String, String), Option<String>>,
     workspaces: HashMap<PackageId, BTreeMap<String, String>>,
     /// (declared deps, import prefix) -> (provider name, range, via) or nothing.
-    phantom_memo: HashMap<(String, String), Option<(String, String, String)>>,
+    phantom_memo: HashMap<(String, String), Option<(String, String, PackageId)>>,
 }
 
 /// Dependencies declared in a package.json: name -> range. Non-registry specs are skipped.
@@ -84,7 +84,7 @@ impl Npm {
         pristine: &Path,
         file: &str,
         imp: &str,
-    ) -> Result<Option<(Target, Option<String>)>> {
+    ) -> Result<Option<(Target, Option<PackageId>)>> {
         // Workspace siblings inside the same GitHub repository.
         if id.is_github() {
             let ws = self.workspaces(id, pristine).clone();
@@ -141,7 +141,7 @@ impl Npm {
                 None => continue,
             };
             if let Some(r2) = sub.get(prefix).cloned() {
-                let via = format!("npm/{name}@{version}");
+                let via = PackageId::npm(&name, &version);
                 self.phantom_memo.insert(key, Some((prefix.to_string(), r2.clone(), via.clone())));
                 return Ok(self.npm_target(store, prefix, &r2, rest)?.map(|t| (t, Some(via))));
             }

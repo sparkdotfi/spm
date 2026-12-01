@@ -40,7 +40,7 @@ pub enum Reachability {
 
 fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").env("GIT_LFS_SKIP_SMUDGE", "1").env("HOME", crate::user_home());
+    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").env("GIT_LFS_SKIP_SMUDGE", "1");
     c
 }
 
@@ -217,6 +217,34 @@ pub fn is_pristine_checkout(dir: &Path, sha: &str) -> bool {
         .output()
         .map(|o| o.status.success() && o.stdout.is_empty())
         .unwrap_or(false)
+}
+
+impl Reachability {
+    /// On the default branch or a tag.
+    pub fn released(&self) -> bool {
+        matches!(self, Self::DefaultBranch(_) | Self::Tag(_))
+    }
+
+    /// Why `id`'s commit fails the commit rule, for messages.
+    pub fn explain(&self, id: &spm_core::PackageId) -> String {
+        match self {
+            Self::OtherBranch(b) => {
+                format!("{id}: commit is only on branch `{b}`, not on the default branch or a tag; pin a released commit")
+            }
+            Self::Unreachable => format!("{id}: commit is not on any branch or tag (a deleted branch, or a commit from a fork)"),
+            Self::DefaultBranch(_) | Self::Tag(_) => format!("{id}: released"),
+        }
+    }
+
+    /// The lockfile record for an unreleased commit.
+    pub fn unreleased(&self) -> Option<spm_core::Unreleased> {
+        use spm_core::{Unreleased, UnreleasedReason};
+        match self {
+            Self::OtherBranch(b) => Some(Unreleased { reason: UnreleasedReason::OtherBranch, branch: Some(b.clone()) }),
+            Self::Unreachable => Some(Unreleased { reason: UnreleasedReason::NoBranchOrTag, branch: None }),
+            Self::DefaultBranch(_) | Self::Tag(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]

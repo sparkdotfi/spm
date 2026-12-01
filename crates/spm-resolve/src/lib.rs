@@ -19,7 +19,8 @@ mod npm;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use spm_core::{DepSpec, LockedPackage, Lockfile, Manifest, PackageId, Target, is_excluded};
+use spm_core::{DepSpec, LockedPackage, Lockfile, Manifest, PackageId, Phantom, Target, Unresolved, UnresolvedReason, is_excluded};
+use spm_source::git::Reachability;
 use spm_source::Store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -32,16 +33,16 @@ pub struct FileRes {
     pub targets: BTreeMap<String, Target>,
     /// Files of the same package reached through relative imports that stay as they are.
     pub local: Vec<String>,
-    pub unresolved: Vec<String>,
-    pub phantom: Vec<String>,
+    pub unresolved: Vec<Unresolved>,
+    pub phantom: Vec<Phantom>,
 }
 
 #[derive(Default)]
 struct Acc {
     imports: BTreeMap<String, BTreeMap<String, Target>>,
     deps: BTreeSet<PackageId>,
-    unresolved: Vec<String>,
-    phantom: Vec<String>,
+    unresolved: Vec<Unresolved>,
+    phantom: Vec<Phantom>,
 }
 
 pub struct Resolver<'a> {
@@ -61,10 +62,9 @@ pub struct Resolver<'a> {
 
 impl<'a> Resolver<'a> {
     pub fn new(store: &'a Store) -> Self {
-        forge::isolate_environment(store);
         Self {
             store,
-            forge: forge::Forge::default(),
+            forge: forge::Forge::new(store.root.join("forge-home")),
             npm: npm::Npm::default(),
             verbose: true,
             direct: BTreeSet::new(),
@@ -105,7 +105,7 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn check_all_reachable(&self, ids: &[PackageId]) -> BTreeMap<PackageId, Result<()>> {
+    fn check_all_reachable(&self, ids: &[PackageId]) -> BTreeMap<PackageId, Result<Reachability>> {
         let mut by_repo: BTreeMap<String, Vec<PackageId>> = BTreeMap::new();
         for id in ids {
             by_repo.entry(id.name()).or_default().push(id.clone());
@@ -117,10 +117,10 @@ impl<'a> Resolver<'a> {
         let groups: Vec<Vec<PackageId>> = by_repo.into_values().collect();
         let mut out = BTreeMap::new();
         for chunk in groups.chunks(8) {
-            let results: Vec<Vec<(PackageId, Result<()>)>> = std::thread::scope(|s| {
+            let results: Vec<Vec<(PackageId, Result<Reachability>)>> = std::thread::scope(|s| {
                 let handles: Vec<_> = chunk
                     .iter()
-                    .map(|group| s.spawn(move || group.iter().map(|id| (id.clone(), store.check_reachable(id).map(|_| ()))).collect::<Vec<_>>()))
+                    .map(|group| s.spawn(move || group.iter().map(|id| (id.clone(), store.reachability(id))).collect::<Vec<_>>()))
                     .collect();
                 handles.into_iter().map(|h| h.join().expect("commit-rule thread panicked")).collect()
             });
@@ -139,7 +139,7 @@ impl<'a> Resolver<'a> {
             let loaded: BTreeMap<String, FileRes> = std::fs::read_to_string(self.cache_file(id))
                 .ok()
                 .and_then(|s| serde_json::from_str::<CacheFile>(&s).ok())
-                .filter(|c| c.spm == spm_core::SPM_MAJOR && c.forge_resolver == spm_core::FORGE_RESOLVER)
+                .filter(|c| c.format == CACHE_FORMAT && c.spm == spm_core::SPM_MAJOR && c.forge_resolver == spm_core::FORGE_RESOLVER)
                 .map(|c| c.files)
                 .unwrap_or_default();
             self.cache.insert(id.clone(), loaded);
@@ -167,7 +167,7 @@ impl<'a> Resolver<'a> {
                     self.resolve_import(id, &view, &pristine, file, &imp.path, &mut res)?;
                 }
             }
-            Err(e) => res.unresolved.push(format!("{e:?}")),
+            Err(_) => res.unresolved.push(Unresolved { file: file.to_string(), import: String::new(), reason: UnresolvedReason::EscapedPath }),
         }
         res.local.sort();
         res.local.dedup();
@@ -181,6 +181,7 @@ impl<'a> Resolver<'a> {
             let path = self.cache_file(&id);
             std::fs::create_dir_all(path.parent().unwrap())?;
             let c = CacheFile {
+                format: CACHE_FORMAT,
                 spm: spm_core::SPM_MAJOR,
                 forge_resolver: spm_core::FORGE_RESOLVER.to_string(),
                 files: self.cache[&id].clone(),
@@ -205,7 +206,7 @@ impl<'a> Resolver<'a> {
 
         // 1. forge's resolution (GitHub packages only: npm packages resolve through package.json).
         if id.is_github()
-            && let Some(abs) = self.forge.resolve(view, file, imp)
+            && let Some(abs) = self.forge.resolve(view, file, imp)?
             && let Ok(rel) = abs.strip_prefix(view)
         {
             let rel = rel.to_string_lossy().replace('\\', "/");
@@ -222,7 +223,7 @@ impl<'a> Resolver<'a> {
             if pristine.join(&lexical).is_file() {
                 res.local.push(lexical_s);
             } else {
-                res.unresolved.push(format!("\"{imp}\""));
+                res.unresolved.push(Unresolved { file: file.to_string(), import: imp.to_string(), reason: UnresolvedReason::NotFound });
             }
             return Ok(());
         }
@@ -230,11 +231,11 @@ impl<'a> Resolver<'a> {
         match self.npm.resolve(self.store, id, pristine, file, imp)? {
             Some((t, phantom)) => {
                 if let Some(via) = phantom {
-                    res.phantom.push(format!("\"{imp}\" -> {} (via {via})", t.package));
+                    res.phantom.push(Phantom { file: file.to_string(), import: imp.to_string(), provider: t.package.clone(), via });
                 }
                 res.targets.insert(imp.to_string(), t);
             }
-            None => res.unresolved.push(format!("\"{imp}\"")),
+            None => res.unresolved.push(Unresolved { file: file.to_string(), import: imp.to_string(), reason: UnresolvedReason::NotFound }),
         }
         Ok(())
     }
@@ -257,7 +258,7 @@ impl<'a> Resolver<'a> {
         let todo: Vec<(&String, &DepSpec)> = manifest
             .dependencies
             .iter()
-            .filter(|(k, s)| previous.and_then(|p| p.direct.get(*k)).filter(|d| !update && d.requested == s.requested()).is_none())
+            .filter(|(k, s)| previous.and_then(|p| p.direct.get(*k)).filter(|d| !update && &d.requested == *s).is_none())
             .collect();
         for (k, s) in &todo {
             self.log(format!("resolving {k} ({})", s.requested()));
@@ -272,8 +273,7 @@ impl<'a> Resolver<'a> {
             hs.into_iter().map(|(k, h)| (k, h.join().expect("resolver thread panicked"))).collect()
         });
         for (key, spec) in &manifest.dependencies {
-            let requested = spec.requested();
-            let reuse = previous.and_then(|p| p.direct.get(key)).filter(|d| !update && d.requested == requested);
+            let reuse = previous.and_then(|p| p.direct.get(key)).filter(|d| !update && &d.requested == spec);
             let id = match reuse {
                 Some(d) => d.package.clone(),
                 None => match resolved.remove(key) {
@@ -286,7 +286,7 @@ impl<'a> Resolver<'a> {
                 self.log(format!("note: `{key}` is the same commit as {claimed}; using that name"));
             }
             let id = claimed;
-            lock.direct.insert(key.clone(), spm_core::lock::DirectDep { package: id, requested });
+            lock.direct.insert(key.clone(), spm_core::lock::DirectDep { package: id, requested: spec.clone() });
         }
         self.direct = lock.direct.values().map(|d| d.package.clone()).collect();
 
@@ -319,8 +319,8 @@ impl<'a> Resolver<'a> {
                 }
             }
             let a = acc.entry(id.clone()).or_default();
-            a.unresolved.extend(fr.unresolved.iter().map(|u| format!("{file}: {u}")));
-            a.phantom.extend(fr.phantom.iter().map(|u| format!("{file}: {u}")));
+            a.unresolved.extend(fr.unresolved.iter().cloned());
+            a.phantom.extend(fr.phantom.iter().cloned());
             let mut next = Vec::new();
             for (imp, mut t) in targets {
                 t.package = self.claim(t.package.clone());
@@ -348,7 +348,7 @@ impl<'a> Resolver<'a> {
             .filter(|id| id.is_github() && previous.and_then(|p| p.get(id)).is_none())
             .cloned()
             .collect();
-        let reach = self.check_all_reachable(&to_check);
+        let mut reach = self.check_all_reachable(&to_check);
 
         // Assemble packages.
         for (id, a) in acc {
@@ -365,13 +365,16 @@ impl<'a> Resolver<'a> {
             // forking it.
             let mut unreleased = previous.and_then(|p| p.get(&id)).and_then(|p| p.unreleased.clone());
             if unreleased.is_none()
-                && let Some(Err(e)) = reach.get(&id).map(|r| r.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")))
+                && let Some(r) = reach.remove(&id)
             {
-                if self.direct.contains(&id) {
-                    return Err(e);
+                let r = r.with_context(|| format!("checking {id} against the commit rule"))?;
+                if !r.released() {
+                    if self.direct.contains(&id) {
+                        anyhow::bail!("{}", r.explain(&id));
+                    }
+                    self.log(format!("    warning: {} (a dependency of a dependency: accepted and recorded in spm.lock)", r.explain(&id)));
+                    unreleased = r.unreleased();
                 }
-                self.log(format!("    warning: {e:#} (a dependency of a dependency: accepted and recorded in spm.lock)"));
-                unreleased = Some(format!("{e:#}"));
             }
             let (pristine, integrity) = self.store.pristine(&id)?;
             let mut unresolved = a.unresolved;
@@ -379,6 +382,10 @@ impl<'a> Resolver<'a> {
             unresolved.dedup();
             for u in &unresolved {
                 self.log(format!("    warning: unresolved import in {id}: {u}"));
+            }
+            let symlinks = spm_source::store::symlinks(&pristine);
+            if !symlinks.is_empty() {
+                self.log(format!("    note: {id} contains {} symlinked non-Solidity file(s), not installed (listed in spm.lock)", symlinks.len()));
             }
             let mut locked = LockedPackage {
                 id: id.clone(),
@@ -388,6 +395,7 @@ impl<'a> Resolver<'a> {
                 deps,
                 unresolved,
                 unreleased,
+                symlinks,
                 phantom: a.phantom,
                 imports: a.imports,
             };
@@ -399,8 +407,13 @@ impl<'a> Resolver<'a> {
     }
 }
 
+const CACHE_FORMAT: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct CacheFile {
+    /// Bumped whenever `FileRes` changes shape; a mismatched cache is discarded.
+    #[serde(default)]
+    format: u32,
     spm: u32,
     forge_resolver: String,
     files: BTreeMap<String, FileRes>,
@@ -432,13 +445,19 @@ pub fn solidity_files(dir: &Path) -> Vec<String> {
 }
 
 /// Project-level resolution for `spm migrate`: forge's resolution of the *project's* imports in
-/// its current (submodule-based) checkout. Keep one instance: forge's config (and its remapping
-/// discovery over every submodule) is loaded once per build root.
-#[derive(Default)]
+/// its current (submodule-based) checkout, through the same isolated worker. Keep one instance:
+/// forge's config (and its remapping discovery over every submodule) is loaded once per build root.
 pub struct ProjectResolver(forge::Forge);
 
 impl ProjectResolver {
-    pub fn resolve(&mut self, root: &Path, file: &str, imp: &str) -> Option<PathBuf> {
+    pub fn new(store: &Store) -> Self {
+        Self(forge::Forge::new(store.root.join("forge-home")))
+    }
+
+    pub fn resolve(&mut self, root: &Path, file: &str, imp: &str) -> Result<Option<PathBuf>> {
         self.0.resolve(root, file, imp)
     }
 }
+
+/// Entry point of the forge worker subprocess (the CLI's hidden `__forge-worker` command).
+pub use forge::{WORKER_ARG, serve_worker};

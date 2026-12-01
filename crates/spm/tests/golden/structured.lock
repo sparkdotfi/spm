@@ -1,0 +1,77 @@
+format = 1
+spm = 0
+forge_resolver = "1.10.1"
+
+[direct.mono]
+package = "github/acme/mono@534771240b16e1bc470e0ea253a8fb07beadfabd"
+
+[direct.mono.requested]
+github = "acme/mono"
+
+[direct.top]
+package = "github/acme/top@e563609479dcb5d2c808a1a0f68b7ad900fed568"
+
+[direct.top.requested]
+github = "acme/top"
+
+[[package]]
+id = "github/acme/ghost@c7747a6c9724bb17eeb33baaff4a27ba96f59b91"
+pristine = "sha256-14e84e8492d4e9c76945357f716d6dae4cac64a95e82ab589f308a289d9aeb43"
+installed = "sha256-14e84e8492d4e9c76945357f716d6dae4cac64a95e82ab589f308a289d9aeb43"
+deps = []
+
+[package.unreleased]
+reason = "no-branch-or-tag"
+
+[package.imports]
+
+[[package]]
+id = "github/acme/mono@534771240b16e1bc470e0ea253a8fb07beadfabd"
+pristine = "sha256-8f0019894314bed1a426260fdc76e55fafdc148cc47e5b19d0dec04335216ae3"
+installed = "sha256-5b290097c470f1288816839ea53dfce9b83ba44eeb6cdc6fe1e1daefffbcc97f"
+deps = [
+    "npm/@oz/c@1.2.0",
+    "npm/bytes@1.3.0",
+]
+
+[[package.unresolved]]
+file = "packages/b/contracts/Dead.sol"
+import = "nowhere/X.sol"
+reason = "not-found"
+
+[[package.phantom]]
+file = "packages/b/contracts/B.sol"
+import = "bytes/Bytes.sol"
+provider = "npm/bytes@1.3.0"
+via = "npm/@oz/c@1.2.0"
+
+[package.imports."packages/b/contracts/B.sol"]
+"@oz/c/C.sol" = "npm/@oz/c@1.2.0:C.sol"
+"bytes/Bytes.sol" = "npm/bytes@1.3.0:Bytes.sol"
+
+[[package]]
+id = "github/acme/top@e563609479dcb5d2c808a1a0f68b7ad900fed568"
+pristine = "sha256-4a55d4fe17f7b57a27d15216ce587252e2ad4040799b91db682fc52c8b78ade2"
+installed = "sha256-9bdad60b31640efb8e3f4aad5131ebf3f7bb29c1d61e2d8965ca13df42205c86"
+deps = ["github/acme/ghost@c7747a6c9724bb17eeb33baaff4a27ba96f59b91"]
+
+[package.imports."src/T.sol"]
+"ghost/G.sol" = "github/acme/ghost@c7747a6c9724bb17eeb33baaff4a27ba96f59b91:src/G.sol"
+
+[[package]]
+id = "npm/@oz/c@1.2.0"
+pristine = "sha256-7e4f259a22ca3da502e4f1035a2ce39662ca4d0ad94243d6be07e43ec2dea5ab"
+installed = "sha256-7e4f259a22ca3da502e4f1035a2ce39662ca4d0ad94243d6be07e43ec2dea5ab"
+integrity = "sha512-dansEA9rr0L8cE0t38C4PyBBgg2hE8hYTUdS6YSUh+tYixdl7WUykZ4ZXYFKqI+48Wcqr1snb41Qqe5TCgjBEQ=="
+deps = []
+
+[package.imports]
+
+[[package]]
+id = "npm/bytes@1.3.0"
+pristine = "sha256-1b65fdf39d42dd8ca7a8745a4b22ba9734a60e28659a89ba92ef2b8f46b9314a"
+installed = "sha256-1b65fdf39d42dd8ca7a8745a4b22ba9734a60e28659a89ba92ef2b8f46b9314a"
+integrity = "sha512-TKCxFh7FK8YGOhJL07MBPA2ZBZ7O9NRLWE8z1z+SMA5x4glVeO/xielrvPVlWhgqAS2Kdzo04WWaTY5q/TOQcg=="
+deps = []
+
+[package.imports]

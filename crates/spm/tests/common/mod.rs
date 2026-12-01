@@ -117,11 +117,24 @@ impl World {
 
     /// Run spm in `dir` with a named store.
     pub fn spm_with(&self, dir: &Path, args: &[&str], store: &str) -> Run {
+        self.spm_env(dir, args, store, &[])
+    }
+
+    /// Run spm in `dir` with a named store and extra environment variables.
+    pub fn spm_env(&self, dir: &Path, args: &[&str], store: &str, vars: &[(&str, &str)]) -> Run {
         let mut c = Command::new(env!("CARGO_BIN_EXE_spm"));
         c.current_dir(dir).args(args);
         self.env(&mut c);
         c.env("SPM_HOME", self.store(store));
+        for (k, v) in vars {
+            c.env(k, v);
+        }
         Run { args: args.iter().map(|a| a.to_string()).collect(), out: c.output().expect("spm") }
+    }
+
+    /// The home directory every process in this world sees.
+    pub fn home(&self) -> PathBuf {
+        self.root().join("home")
     }
 
     /// Publish a package version to the registry stub. `files` are paths inside the package;
@@ -234,6 +247,10 @@ impl Repo<'_> {
 
     pub fn spm_with(&self, args: &[&str], store: &str) -> Run {
         self.w.spm_with(&self.dir, args, store)
+    }
+
+    pub fn spm_env(&self, args: &[&str], store: &str, vars: &[(&str, &str)]) -> Run {
+        self.w.spm_env(&self.dir, args, store, vars)
     }
 
     /// The installed folder of a GitHub package, relative to the project root.
