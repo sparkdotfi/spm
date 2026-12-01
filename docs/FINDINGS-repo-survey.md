@@ -215,7 +215,7 @@ Rewriting only what the project actually reaches would cut this to the packages 
 ### F14. Commit-rule cases in the wild
 
 - **Pendle rewrote its default branch.** `main` is now a single squashed commit (2026-11-16) with no shared history. `spark-spells`' direct pin `b026075` ("5.8.4", May 2025) survives only on a leftover branch, with no tag. Under the strict rule, the only valid pin is the new `main`. Re-pinning also changed Pendle's folder layout, so forge's auto-detected `pendle-core-v2-public/` remapping changed meaning, and one `spark-spells` import stopped resolving. That's a live example of auto-detected remappings silently depending on a dependency's layout.
-- **A dependency of a dependency pinned to a deleted-branch commit.** `spark-gov-relay@60b57c9` pins `xchain-helpers` at `6be2397` (June 2024), which is on no branch or tag, probably a branch deleted after a squash merge. Through git alone this looks exactly like a fork-network commit. The draft rejects it by default; `--allow-unreleased-transitive` accepts it, records it in `spm.lock`, and `spm check` warns about it.
+- **A dependency of a dependency pinned to a deleted-branch commit.** `spark-gov-relay@60b57c9` pins `xchain-helpers` at `6be2397` (June 2024), which is on no branch or tag, probably a branch deleted after a squash merge. Through git alone this looks exactly like a fork-network commit. The first draft rejected it unless the user opted in. Decided since: dependencies of dependencies like this are accepted with a warning and recorded in `spm.lock`, and `spm check` reports them.
 
 ### F15. Canonical names need the GitHub API
 
