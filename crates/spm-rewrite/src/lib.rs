@@ -88,13 +88,11 @@ pub fn find_imports(src: &str) -> Result<Vec<ImportPath>, ScanError> {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
                 i += 1;
             }
+            // `import` is a reserved word in Solidity, so outside comments and strings it always
+            // starts an import directive.
             if &b[start..i] == b"import" && !in_import {
-                // Not a member access like `x.import` (not valid Solidity anyway).
-                let prev = b[..start].iter().rev().find(|ch| !ch.is_ascii_whitespace());
-                if prev != Some(&b'.') {
-                    in_import = true;
-                    took_path = false;
-                }
+                in_import = true;
+                took_path = false;
             }
             continue;
         }
@@ -186,6 +184,14 @@ mod tests {
             import "real.sol"; // trailing "x.sol"
         "#;
         assert_eq!(paths(src), ["real.sol"]);
+    }
+
+    #[test]
+    fn comment_ending_in_a_full_stop_before_an_import() {
+        // forge-std's StdUtils.sol: the comment's trailing `.` once made the scanner skip the
+        // next line's import as if it were a member access (found by the lexer-vs-solar test).
+        let src = "import {A} from \"./A.sol\";\n// TODO Remove import.\nimport {B} from \"./B.sol\";\n";
+        assert_eq!(paths(src), ["./A.sol", "./B.sol"]);
     }
 
     #[test]

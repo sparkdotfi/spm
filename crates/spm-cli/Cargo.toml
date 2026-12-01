@@ -17,6 +17,8 @@ spm-resolve.workspace = true
 spm-source.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

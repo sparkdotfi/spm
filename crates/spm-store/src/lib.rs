@@ -118,6 +118,12 @@ impl Store {
         self.root.join("meta").join(kind).join(format!("{}.json", id.dir()))
     }
 
+    /// Where a package's rewritten (installed) tree is cached, keyed by its tree hash. Content
+    /// addressed: one directory per distinct installed tree, never modified once written.
+    pub fn installed_dir(&self, tree_hash: &str) -> PathBuf {
+        self.root.join("installed").join(tree_hash)
+    }
+
     pub fn pristine_dir(&self, id: &PackageId) -> PathBuf {
         self.root.join("pristine").join(id.dir())
     }

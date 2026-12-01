@@ -5543,6 +5543,8 @@ dependencies = [
  "spm-source",
  "tar",
  "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -5566,6 +5568,7 @@ dependencies = [
  "spm-core",
  "spm-rewrite",
  "spm-store",
+ "tracing",
 ]
 
 [[package]]
@@ -5582,6 +5585,7 @@ dependencies = [
  "spm-rewrite",
  "spm-source",
  "spm-store",
+ "tracing",
  "walkdir",
 ]
 

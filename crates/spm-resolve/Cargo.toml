@@ -18,3 +18,7 @@ serde_json.workspace = true
 walkdir.workspace = true
 foundry-config.workspace = true
 foundry-compilers.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+walkdir.workspace = true

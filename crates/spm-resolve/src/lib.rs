@@ -48,8 +48,6 @@ pub struct Resolver<'a> {
     pub store: &'a Store,
     forge: forge::Forge,
     npm: npm::Npm,
-    /// Print progress to stderr.
-    pub verbose: bool,
     direct: BTreeSet<PackageId>,
     /// GitHub commit -> the package id it was first claimed as (see [`Resolver::claim`]).
     by_commit: BTreeMap<String, PackageId>,
@@ -65,7 +63,6 @@ impl<'a> Resolver<'a> {
             store,
             forge: forge::Forge::new(store.root.join("forge-home")),
             npm: npm::Npm::default(),
-            verbose: true,
             direct: BTreeSet::new(),
             by_commit: BTreeMap::new(),
             cache: BTreeMap::new(),
@@ -74,11 +71,6 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn log(&self, msg: impl AsRef<str>) {
-        if self.verbose {
-            eprintln!("{}", msg.as_ref());
-        }
-    }
 
     /// Resolve a manifest dependency to an exact package.
     pub fn resolve_spec(&mut self, key: &str, spec: &DepSpec) -> Result<PackageId> {
@@ -110,22 +102,27 @@ impl<'a> Resolver<'a> {
             by_repo.entry(id.name()).or_default().push(id.clone());
         }
         if !by_repo.is_empty() {
-            self.log(format!("  checking {} commit(s) in {} repositories against the commit rule", ids.len(), by_repo.len()));
+            tracing::info!("  checking {} commit(s) in {} repositories against the commit rule", ids.len(), by_repo.len());
         }
+        // A fixed pool of workers pulls one repository at a time; commits of one repository stay
+        // on one worker (they share its history fetch).
+        const WORKERS: usize = 8;
         let store = self.store;
-        let groups: Vec<Vec<PackageId>> = by_repo.into_values().collect();
-        let mut out = BTreeMap::new();
-        for chunk in groups.chunks(8) {
-            let results: Vec<Vec<(PackageId, Result<Reachability>)>> = std::thread::scope(|s| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|group| s.spawn(move || group.iter().map(|id| (id.clone(), store.reachability(id))).collect::<Vec<_>>()))
-                    .collect();
-                handles.into_iter().map(|h| h.join().expect("commit-rule thread panicked")).collect()
-            });
-            out.extend(results.into_iter().flatten());
-        }
-        out
+        let queue = std::sync::Mutex::new(by_repo.into_values().collect::<Vec<Vec<PackageId>>>());
+        let results = std::sync::Mutex::new(BTreeMap::new());
+        std::thread::scope(|s| {
+            for _ in 0..WORKERS {
+                s.spawn(|| {
+                    while let Some(group) = queue.lock().unwrap().pop() {
+                        for id in group {
+                            let r = store.reachability(&id);
+                            results.lock().unwrap().insert(id, r);
+                        }
+                    }
+                });
+            }
+        });
+        results.into_inner().unwrap()
     }
 
     /// Resolve one file's imports, from the per-package cache when possible.
@@ -254,7 +251,7 @@ impl<'a> Resolver<'a> {
             .filter(|(k, s)| previous.and_then(|p| p.direct.get(*k)).filter(|d| !update && &d.requested == *s).is_none())
             .collect();
         for (k, s) in &todo {
-            self.log(format!("resolving {k} ({})", s.requested()));
+            tracing::info!("resolving {k} ({})", s.requested());
         }
         let store = self.store;
         let mut resolved: BTreeMap<String, Result<PackageId>> = std::thread::scope(|sc| {
@@ -276,7 +273,7 @@ impl<'a> Resolver<'a> {
             };
             let claimed = self.claim(id.clone());
             if claimed != id {
-                self.log(format!("note: `{key}` is the same commit as {claimed}; using that name"));
+                tracing::info!("note: `{key}` is the same commit as {claimed}; using that name");
             }
             let id = claimed;
             lock.direct.insert(key.clone(), spm_core::lock::DirectDep { package: id, requested: spec.clone() });
@@ -301,7 +298,7 @@ impl<'a> Resolver<'a> {
                 continue;
             }
             if announced.insert(id.clone()) && previous.and_then(|p| p.get(&id)).is_none() {
-                self.log(format!("  resolving {id}"));
+                tracing::info!("  resolving {id}");
             }
             let fr = self.resolve_file(&id, &file)?;
             let mut targets = fr.targets.clone();
@@ -365,7 +362,7 @@ impl<'a> Resolver<'a> {
                     if self.direct.contains(&id) {
                         anyhow::bail!("{}", r.explain(&id));
                     }
-                    self.log(format!("    warning: {} (a dependency of a dependency: accepted and recorded in spm.lock)", r.explain(&id)));
+                    tracing::warn!("    warning: {} (a dependency of a dependency: accepted and recorded in spm.lock)", r.explain(&id));
                     unreleased = r.unreleased();
                 }
             }
@@ -374,11 +371,11 @@ impl<'a> Resolver<'a> {
             unresolved.sort();
             unresolved.dedup();
             for u in &unresolved {
-                self.log(format!("    warning: unresolved import in {id}: {u}"));
+                tracing::warn!("    warning: unresolved import in {id}: {u}");
             }
             let symlinks = spm_store::symlinks(&pristine);
             if !symlinks.is_empty() {
-                self.log(format!("    note: {id} contains {} symlinked non-Solidity file(s), not installed (listed in spm.lock)", symlinks.len()));
+                tracing::info!("    note: {id} contains {} symlinked non-Solidity file(s), not installed (listed in spm.lock)", symlinks.len());
             }
             let mut locked = LockedPackage {
                 id: id.clone(),

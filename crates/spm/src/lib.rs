@@ -39,7 +39,7 @@ pub fn lock(store: &Store, root: &Path, manifest: &Manifest, update: bool) -> Re
     let mut resolver = spm_resolve::Resolver::new(store);
     let lock = resolver.lock(manifest, previous.as_ref(), update)?;
     lock.save(root)?;
-    let install = spm_install::install(store, root, &lock, true)?;
+    let install = spm_install::install(store, root, &lock)?;
     let mut retarget = project::Retarget::default();
     if let Some(prev) = &previous {
         let changes: Vec<(PackageId, Option<PackageId>)> = prev
@@ -91,6 +91,6 @@ pub fn update(store: &Store, root: &Path) -> Result<LockOutcome> {
 /// Make `lib/` match `spm.lock`.
 pub fn install(store: &Store, root: &Path) -> Result<(Lockfile, InstallReport)> {
     let lock = Lockfile::load(root)?.context("no spm.lock; run `spm add` or `spm migrate` first")?;
-    let report = spm_install::install(store, root, &lock, true)?;
+    let report = spm_install::install(store, root, &lock)?;
     Ok((lock, report))
 }

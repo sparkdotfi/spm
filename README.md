@@ -30,6 +30,7 @@ spm install                                             # rebuild lib/ from spm.
 spm tree --duplicates                                   # repositories installed at several versions
 spm why forge-std                                       # which chains pull a package in
 spm check                                               # project rules + lib/ matches spm.lock
+spm -q update                                           # -q: warnings only; -v / -vv: more detail
 ```
 
 In your own code, import **only direct dependencies** (those in `spm.toml`), and always with relative paths:

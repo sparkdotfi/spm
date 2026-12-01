@@ -14,6 +14,12 @@ struct Cli {
     /// Project root (default: current directory).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
+    /// Only print warnings and errors.
+    #[arg(short, long, global = true, conflicts_with = "verbose")]
+    quiet: bool,
+    /// More detail (-v debug, -vv trace).
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -68,6 +74,7 @@ enum Cmd {
 fn main() {
     // The isolated forge-resolution worker (see spm_resolve::serve_worker); never typed by users.
     if std::env::args().nth(1).as_deref() == Some(spm_resolve::WORKER_ARG) {
+        init_logging(tracing::Level::WARN);
         if let Err(e) = spm_resolve::serve_worker() {
             eprintln!("forge worker: {e:#}");
             std::process::exit(1);
@@ -80,8 +87,25 @@ fn main() {
     }
 }
 
+/// Progress and warnings go to stderr through `tracing`; reports go to stdout.
+fn init_logging(level: tracing::Level) {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(level)
+        .without_time()
+        .with_target(false)
+        .with_level(false)
+        .try_init();
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    init_logging(match (cli.quiet, cli.verbose) {
+        (true, _) => tracing::Level::WARN,
+        (_, 0) => tracing::Level::INFO,
+        (_, 1) => tracing::Level::DEBUG,
+        _ => tracing::Level::TRACE,
+    });
     let root = match cli.root {
         Some(r) => r,
         None => std::env::current_dir()?,

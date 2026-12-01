@@ -254,3 +254,11 @@ What it took:
 4. **Network work in parallel.** The commit-rule history fetches run one thread per repository, and direct GitHub refs resolve in parallel.
 
 What's left is mostly forge's own remapping discovery on the project (3–4s), plus the commit-rule history fetches.
+
+### F17. The import scanner, checked against forge's parser
+
+spm finds import paths with its own small scanner. A test runs it and forge's `solar`-based parser over every `.sol` file in the three Spark projects with all dependencies checked out (37,840 files, about 92,000 imports).
+
+The first run found **155 files** where the scanner missed an import. The cause: a comment ending in `.` just before an import (forge-std's `// TODO Remove import.`) made the scanner take the next `import` for a member access. That check guarded against nothing, since `import` is a reserved word, so it was removed. After the fix the two agree exactly.
+
+Effect on lockfiles: one package per affected project gained a previously missed import rewrite, in OZ-upgradeable's `StatelessUpgradeable.sol` mock and in a Pendle Euler adapter. Neither file is compiled by these projects, which is why no build failed.

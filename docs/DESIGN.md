@@ -166,7 +166,7 @@ Excluded files are copied unchanged, and nothing is fetched for their imports.
 
 Algorithm, for each import in each non-test `.sol` file:
 
-1. Lex the file with `solar`. The lexer handles all four `import` forms, both quote styles, escapes, and `import` inside comments or strings.
+1. Find the import paths with spm's own small scanner (`spm-rewrite`), which understands comments, strings and the `import` keyword. A test compares it with forge's own `solar`-based parser over a corpus and fails on any difference. Over the three Spark projects with every dependency checked out (37,841 files, 91,999 imports) they agree exactly. The comparison found one scanner bug, a comment ending in `.` just before an import, now fixed.
 2. Resolve the import string against the package's **original** layout:
    - A relative import that lands inside the package itself is kept. Its form is normalised (step 3).
    - A relative import that leaves the package itself (e.g. `../lib/forge-std/src/Test.sol` into a submodule), or a non-relative import, is resolved by the longest prefix match in the resolution table.
@@ -210,7 +210,7 @@ The hash is always computed over the **extracted tree**, never over the archive 
 
 - `spm install` makes `lib/` exactly match the lockfile. It adds missing packages and removes anything not listed.
 - **Draft:** GitHub packages are fetched with the user's `git`: a shallow fetch of the exact commit, then `git archive`. A separate history-only fetch (`--filter=tree:0`) checks the commit rule. npm packages come as registry tarballs, verified against their `integrity`. Archive downloads (codeload) can replace the git fetch later; the tree hash makes the method irrelevant.
-- Store (`$SPM_HOME`, default `~/.spm`): `git/` bare repos, `pristine/` upstream trees, `views/` packages with their submodules mounted (forge resolution only), `meta/` cached submodule mounts and canonical names. The draft rewrites at install time rather than caching rewritten trees.
+- Store (`$SPM_HOME`, default `~/.spm`): `git/` bare repos, `pristine/` upstream trees, `views/` packages with their submodules mounted (forge resolution only), `installed/<tree hash>/` each package's rewritten tree, built once when it is locked and copied by `install`, and `meta/` per-package caches (submodule mounts, file resolutions).
 - **Private repos** are fetched with the user's own `git` setup (credential helper or SSH): a shallow fetch of the exact commit, then `git archive`. Access is the user's responsibility. Because hashes are over the extracted tree, the fetch method never affects the result.
 - A global content-addressed store at `~/.spm/store/<installed-hash>/` holds rewritten trees. `lib/` gets **copies**, or reflinks where the filesystem supports them.
   - Never symlinks: a symlinked folder would break the `../` structure for IDEs.

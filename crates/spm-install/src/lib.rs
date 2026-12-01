@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use spm_core::{LIB_DIR, LockedPackage, Lockfile};
 use spm_store::Store;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const STATE_FILE: &str = ".spm-state.json";
 
@@ -32,19 +32,38 @@ pub fn materialize(store: &Store, p: &LockedPackage, dest: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Tree hash of a package once installed (computed in a scratch directory).
+/// Build a package's installed (rewritten) tree once, into the store's cache keyed by its tree
+/// hash. Returns (tree hash, cached directory). A tree already cached under `p.installed` is reused
+/// without rebuilding.
+pub fn build(store: &Store, p: &LockedPackage) -> Result<(String, PathBuf)> {
+    if !p.installed.is_empty() {
+        let cached = store.installed_dir(&p.installed);
+        if cached.is_dir() {
+            return Ok((p.installed.clone(), cached));
+        }
+    }
+    let staging = store.root.join("installed").join(format!(".build-{}-{}", std::process::id(), p.id.dir().replace('/', "_")));
+    let _ = std::fs::remove_dir_all(&staging);
+    materialize(store, p, &staging)?;
+    let h = spm_core::tree_hash(&staging)?;
+    let dest = store.installed_dir(&h);
+    if dest.is_dir() {
+        std::fs::remove_dir_all(&staging)?;
+    } else {
+        std::fs::rename(&staging, &dest)?;
+    }
+    Ok((h, dest))
+}
+
+/// Tree hash of a package once installed (its tree is built into the store's cache, so `install`
+/// later copies it instead of rebuilding).
 pub fn installed_hash(store: &Store, p: &LockedPackage) -> Result<String> {
-    let tmp = store.root.join("tmp").join(format!("hash-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    materialize(store, p, &tmp)?;
-    let h = spm_core::tree_hash(&tmp)?;
-    std::fs::remove_dir_all(&tmp)?;
-    Ok(h)
+    Ok(build(store, p)?.0)
 }
 
 /// Make `lib/github` and `lib/npm` match the lockfile exactly. Other entries in `lib/` (e.g.
 /// leftover submodules during a migration) are left alone.
-pub fn install(store: &Store, root: &Path, lock: &Lockfile, verbose: bool) -> Result<InstallReport> {
+pub fn install(store: &Store, root: &Path, lock: &Lockfile) -> Result<InstallReport> {
     let lib = root.join(LIB_DIR);
     std::fs::create_dir_all(&lib)?;
     let state_path = lib.join(STATE_FILE);
@@ -66,14 +85,15 @@ pub fn install(store: &Store, root: &Path, lock: &Lockfile, verbose: bool) -> Re
         if dest.exists() && state.get(dir) == Some(&p.installed) {
             continue;
         }
-        if verbose {
-            eprintln!("  installing {}", p.id);
-        }
+        tracing::info!("  installing {}", p.id);
+        let (_, built) = build(store, p)?;
         let tmp = dest.with_file_name(format!(".{}.tmp", dest.file_name().unwrap().to_string_lossy()));
         let _ = std::fs::remove_dir_all(&tmp);
-        materialize(store, p, &tmp)?;
+        spm_store::copy_tree(&built, &tmp)?;
+        // The copy is verified, whether it was just built or came from the cache.
         let h = spm_core::tree_hash(&tmp)?;
         if h != p.installed {
+            let _ = std::fs::remove_dir_all(&tmp);
             bail!("{}: installed tree hash {h} does not match lockfile {}", p.id, p.installed);
         }
         let _ = std::fs::remove_dir_all(&dest);

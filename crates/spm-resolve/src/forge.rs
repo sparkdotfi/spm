@@ -129,7 +129,7 @@ impl Local {
             .or_insert_with(|| match Config::load_with_root(&build_root) {
                 Ok(c) => Some(c.sanitized().project_paths::<SolcLanguage>()),
                 Err(e) => {
-                    eprintln!("    warning: forge config at {} failed to load: {e}", build_root.display());
+                    tracing::warn!("    warning: forge config at {} failed to load: {e}", build_root.display());
                     None
                 }
             })

@@ -531,3 +531,48 @@ fn symlinked_non_solidity_files_are_listed_not_silently_dropped() {
     assert!(dir.join("src/Real.sol").is_file());
     assert!(!dir.join("initia/dvn.move").exists());
 }
+
+// ---------- Phase 4 ----------
+
+/// Each package's installed tree is built once, into the store; `install` copies it from there
+/// rather than rebuilding (here: without the pristine trees it would be rebuilt from).
+#[test]
+fn install_copies_the_tree_built_at_lock_time() {
+    let w = World::new();
+    lib(&w);
+    let p = w.project("p");
+    p.spm(&["add", "acme/lib", "--tag", "v1"]).ok();
+    let before = p.lib_snapshot();
+    let lock = p.read("spm.lock");
+    for line in lock.lines().filter(|l| l.starts_with("installed = ")) {
+        let h = line.trim_start_matches("installed = ").trim_matches('"');
+        assert!(w.store("default").join("installed").join(h).is_dir(), "no cached tree for {h}");
+    }
+    std::fs::remove_dir_all(w.store("default").join("pristine")).unwrap();
+    std::fs::remove_dir_all(p.dir.join("lib")).unwrap();
+    p.spm(&["install"]).ok();
+    assert_eq!(before, p.lib_snapshot());
+}
+
+/// `-q` keeps warnings and drops progress.
+#[test]
+fn quiet_mode_keeps_warnings_only() {
+    let w = World::new();
+    let g = w.repo("acme", "ghost");
+    g.write("src/G.sol", &sol("contract G0 {}"));
+    g.commit("main");
+    g.git(&["checkout", "-q", "-b", "gone"]);
+    g.write("src/G.sol", &sol("contract G {}"));
+    let gone = g.commit("gone");
+    g.git(&["checkout", "-q", "main"]);
+    g.git(&["branch", "-q", "-D", "gone"]);
+    let t = w.repo("acme", "top");
+    t.write("foundry.toml", "[profile.default]\nremappings = [\"ghost/=lib/ghost/src/\"]\n");
+    t.write("src/T.sol", &sol("import \"ghost/G.sol\";\n\ncontract T {}"));
+    t.submodule("lib/ghost", "acme", "ghost", &gone);
+    t.commit("top");
+    let p = w.project("p");
+    let out = p.spm(&["-q", "add", "acme/top"]).ok();
+    assert!(!out.contains("resolving"), "progress shown with -q:\n{out}");
+    assert!(out.contains("warning:") && out.contains("not on any branch or tag"), "warning missing with -q:\n{out}");
+}
