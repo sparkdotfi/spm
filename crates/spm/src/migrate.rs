@@ -75,7 +75,13 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
                 };
                 let Ok(rel) = abs.strip_prefix(root) else { continue };
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                let Some((owner, inner)) = owner(store, &mounts, &rel)? else { continue };
+                let Some((owner, inner)) = owner(store, &mounts, &rel)? else {
+                    // A project file imported non-relatively (e.g. `src/Foo.sol`): make it relative.
+                    if !imp.path.starts_with("./") && !imp.path.starts_with("../") {
+                        edits.push(Edit { file: file.clone(), import: imp.path.clone(), new: spm_rewrite::relative_import(&file, &rel) });
+                    }
+                    continue;
+                };
                 // The same commit reached under another name (renamed repository) is one package.
                 let owner = same_commit(&needed, owner);
                 needed.entry(owner.clone()).or_insert_with(|| match &owner {

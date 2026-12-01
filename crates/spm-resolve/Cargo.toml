@@ -11,6 +11,7 @@ spm-core.workspace = true
 spm-rewrite.workspace = true
 spm-source.workspace = true
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 walkdir.workspace = true
 foundry-config.workspace = true

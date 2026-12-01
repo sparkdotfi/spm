@@ -27,8 +27,8 @@ pub struct Retarget {
 }
 
 /// For each `(old, new)` direct dependency change, rewrite project imports that point into
-/// `lib/<old>/...` to the same path in `lib/<new>/...`. Imports keep their style: relative stays
-/// relative, `lib/...` stays `lib/...`. Files missing in the new version are reported, not touched.
+/// `lib/<old>/...` to the same path in `lib/<new>/...`, always as a relative import. Files missing
+/// in the new version are reported, not touched.
 pub fn retarget(root: &Path, changes: &[(PackageId, Option<PackageId>)]) -> Result<Retarget> {
     let mut out = Retarget::default();
     for dir in project_dirs(root) {
@@ -54,8 +54,7 @@ pub fn retarget(root: &Path, changes: &[(PackageId, Option<PackageId>)]) -> Resu
                         Some(new) => {
                             let nt = format!("{LIB_DIR}/{}/{inner}", new.dir());
                             if root.join(&nt).is_file() {
-                                let np = if p.starts_with(&format!("{LIB_DIR}/")) { nt } else { spm_rewrite::relative_import(&file, &nt) };
-                                reps.push((imp.clone(), np));
+                                reps.push((imp.clone(), spm_rewrite::relative_import(&file, &nt)));
                             } else {
                                 out.broken.push(format!("{file}: \"{p}\": `{inner}` does not exist in {new}"));
                             }

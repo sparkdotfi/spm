@@ -61,15 +61,12 @@ pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<usize> {
             };
             for imp in imports {
                 let p = &imp.path;
+                // Every import is relative: it then resolves the same way whatever the compiler's
+                // base path, in every tool.
                 let target = if p.starts_with("./") || p.starts_with("../") {
                     spm_rewrite::normalize(&Path::new(&file).parent().unwrap().join(p))
-                } else if p.starts_with(&format!("{LIB_DIR}/")) {
-                    spm_rewrite::normalize(Path::new(p))
-                } else if root.join(p).is_file() {
-                    // Non-relative import of a project file (`src/...`): fine without remappings.
-                    continue;
                 } else {
-                    bad(format!("{file}: import \"{p}\" is neither relative nor under {LIB_DIR}/"));
+                    bad(format!("{file}: import \"{p}\" is not relative (use ./ or ../)"));
                     continue;
                 };
                 let t = target.to_string_lossy().replace('\\', "/");

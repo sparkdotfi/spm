@@ -9,24 +9,39 @@
 //! reachable through declared ones, as npm's hoisted `node_modules` would provide them.
 //!
 //! Each package uses its own pins (DESIGN.md 6.1); nothing is unified across packages.
+//!
+//! Only files reachable from the direct dependencies are resolved and rewritten (see
+//! [`Resolver::lock`]).
 
 mod forge;
 pub mod install;
 mod npm;
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use spm_core::{DepSpec, LockedPackage, Lockfile, Manifest, PackageId, Target, is_excluded};
 use spm_source::Store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-/// Imports of one package.
-#[derive(Debug, Default)]
-pub struct Resolution {
-    pub imports: BTreeMap<String, BTreeMap<String, Target>>,
-    pub deps: BTreeSet<PackageId>,
+/// How one file's imports resolve. Depends only on the package (and, for npm ranges, on when it
+/// was first resolved), never on the project, so it is cached per package in the store.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FileRes {
+    /// Imports that are rewritten: import string -> target.
+    pub targets: BTreeMap<String, Target>,
+    /// Files of the same package reached through relative imports that stay as they are.
+    pub local: Vec<String>,
     pub unresolved: Vec<String>,
     pub phantom: Vec<String>,
+}
+
+#[derive(Default)]
+struct Acc {
+    imports: BTreeMap<String, BTreeMap<String, Target>>,
+    deps: BTreeSet<PackageId>,
+    unresolved: Vec<String>,
+    phantom: Vec<String>,
 }
 
 pub struct Resolver<'a> {
@@ -38,12 +53,26 @@ pub struct Resolver<'a> {
     direct: BTreeSet<PackageId>,
     /// GitHub commit -> the package id it was first claimed as (see [`Resolver::claim`]).
     by_commit: BTreeMap<String, PackageId>,
+    /// Per-package file resolutions (loaded from / saved to the store).
+    cache: BTreeMap<PackageId, BTreeMap<String, FileRes>>,
+    dirty: BTreeSet<PackageId>,
+    views: BTreeMap<PackageId, PathBuf>,
 }
 
 impl<'a> Resolver<'a> {
     pub fn new(store: &'a Store) -> Self {
         forge::isolate_environment(store);
-        Self { store, forge: forge::Forge::default(), npm: npm::Npm::default(), verbose: true, direct: BTreeSet::new(), by_commit: BTreeMap::new() }
+        Self {
+            store,
+            forge: forge::Forge::default(),
+            npm: npm::Npm::default(),
+            verbose: true,
+            direct: BTreeSet::new(),
+            by_commit: BTreeMap::new(),
+            cache: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            views: BTreeMap::new(),
+        }
     }
 
     fn log(&self, msg: impl AsRef<str>) {
@@ -86,32 +115,65 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Resolve every import of every non-test file of a package.
-    pub fn resolve_package(&mut self, id: &PackageId) -> Result<Resolution> {
-        let (pristine, _) = self.store.pristine(id)?;
-        let view = match id {
-            PackageId::Github { .. } => self.store.view(id)?.canonicalize()?,
-            PackageId::Npm { .. } => pristine.canonicalize()?,
-        };
-        let mut res = Resolution::default();
-        for file in solidity_files(&pristine) {
-            if is_excluded(&file) {
-                continue;
-            }
-            let src = std::fs::read_to_string(pristine.join(&file)).with_context(|| format!("reading {file} in {id}"))?;
-            let imports = match spm_rewrite::find_imports(&src) {
-                Ok(i) => i,
-                Err(e) => {
-                    res.unresolved.push(format!("{file}: {e:?}"));
-                    continue;
-                }
-            };
-            for imp in imports {
-                self.resolve_import(id, &view, &pristine, &file, &imp.path, &mut res)?;
-            }
+    fn cache_file(&self, id: &PackageId) -> PathBuf {
+        self.store.root.join("meta").join("resolutions").join(format!("{}.json", id.dir()))
+    }
+
+    /// Resolve one file's imports, from the per-package cache when possible.
+    pub fn resolve_file(&mut self, id: &PackageId, file: &str) -> Result<FileRes> {
+        if !self.cache.contains_key(id) {
+            let loaded: BTreeMap<String, FileRes> = std::fs::read_to_string(self.cache_file(id))
+                .ok()
+                .and_then(|s| serde_json::from_str::<CacheFile>(&s).ok())
+                .filter(|c| c.spm == spm_core::SPM_MAJOR && c.forge_resolver == spm_core::FORGE_RESOLVER)
+                .map(|c| c.files)
+                .unwrap_or_default();
+            self.cache.insert(id.clone(), loaded);
         }
-        res.deps.remove(id);
+        if let Some(r) = self.cache[id].get(file) {
+            return Ok(r.clone());
+        }
+        let (pristine, _) = self.store.pristine(id)?;
+        let view = match self.views.get(id) {
+            Some(v) => v.clone(),
+            None => {
+                let v = match id {
+                    PackageId::Github { .. } => self.store.view(id)?.canonicalize()?,
+                    PackageId::Npm { .. } => pristine.canonicalize()?,
+                };
+                self.views.insert(id.clone(), v.clone());
+                v
+            }
+        };
+        let mut res = FileRes::default();
+        let src = std::fs::read_to_string(pristine.join(file)).with_context(|| format!("reading {file} in {id}"))?;
+        match spm_rewrite::find_imports(&src) {
+            Ok(imports) => {
+                for imp in imports {
+                    self.resolve_import(id, &view, &pristine, file, &imp.path, &mut res)?;
+                }
+            }
+            Err(e) => res.unresolved.push(format!("{e:?}")),
+        }
+        res.local.sort();
+        res.local.dedup();
+        self.cache.get_mut(id).unwrap().insert(file.to_string(), res.clone());
+        self.dirty.insert(id.clone());
         Ok(res)
+    }
+
+    fn save_caches(&mut self) -> Result<()> {
+        for id in std::mem::take(&mut self.dirty) {
+            let path = self.cache_file(&id);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let c = CacheFile {
+                spm: spm_core::SPM_MAJOR,
+                forge_resolver: spm_core::FORGE_RESOLVER.to_string(),
+                files: self.cache[&id].clone(),
+            };
+            std::fs::write(path, serde_json::to_string(&c)?)?;
+        }
+        Ok(())
     }
 
     fn resolve_import(
@@ -121,14 +183,11 @@ impl<'a> Resolver<'a> {
         pristine: &Path,
         file: &str,
         imp: &str,
-        res: &mut Resolution,
+        res: &mut FileRes,
     ) -> Result<()> {
         let relative = imp.starts_with("./") || imp.starts_with("../");
         let lexical = spm_rewrite::normalize(&Path::new(file).parent().unwrap_or(Path::new("")).join(imp));
-        let record = |res: &mut Resolution, t: Target| {
-            res.deps.insert(t.package.clone());
-            res.imports.entry(file.to_string()).or_default().insert(imp.to_string(), t);
-        };
+        let lexical_s = lexical.to_string_lossy().replace('\\', "/");
 
         // 1. forge's resolution (GitHub packages only: npm packages resolve through package.json).
         if id.is_github()
@@ -137,36 +196,44 @@ impl<'a> Resolver<'a> {
         {
             let rel = rel.to_string_lossy().replace('\\', "/");
             let (owner, inner) = self.store.owner_in_view(id, &rel)?;
-            let unchanged_relative = relative && &owner == id && Path::new(&inner) == lexical;
-            if !unchanged_relative {
-                record(res, Target { package: owner, path: inner });
+            if relative && &owner == id && inner == lexical_s {
+                res.local.push(inner);
+            } else {
+                res.targets.insert(imp.to_string(), Target { package: owner, path: inner });
             }
             return Ok(());
         }
-        // Relative imports staying inside the package need nothing.
+        // Relative imports staying inside the package are kept as they are.
         if relative {
             if pristine.join(&lexical).is_file() {
-                return Ok(());
+                res.local.push(lexical_s);
+            } else {
+                res.unresolved.push(format!("\"{imp}\""));
             }
-            res.unresolved.push(format!("{file}: \"{imp}\""));
             return Ok(());
         }
         // 2. npm semantics: workspaces, declared dependencies, phantom dependencies.
         match self.npm.resolve(self.store, id, pristine, file, imp)? {
             Some((t, phantom)) => {
                 if let Some(via) = phantom {
-                    res.phantom.push(format!("{file}: \"{imp}\" -> {} (via {via})", t.package));
+                    res.phantom.push(format!("\"{imp}\" -> {} (via {via})", t.package));
                 }
-                record(res, t);
+                res.targets.insert(imp.to_string(), t);
             }
-            None => res.unresolved.push(format!("{file}: \"{imp}\"")),
+            None => res.unresolved.push(format!("\"{imp}\"")),
         }
         Ok(())
     }
 
-    /// Produce a lockfile for `manifest`. Packages already in `previous` are reused unchanged
-    /// (their resolution is never recomputed); with `update`, direct dependencies are re-resolved
-    /// from their requests.
+    /// Produce a lockfile for `manifest`.
+    ///
+    /// What gets resolved and rewritten: every non-test file of each **direct** dependency (the
+    /// only packages project code may import), plus every file those reach, in any package.
+    /// Files nothing reaches are installed untouched. The lockfile therefore depends only on
+    /// `spm.toml`, never on the project's code.
+    ///
+    /// Resolutions already in `previous` are kept as they are; with `update`, direct dependencies
+    /// are re-resolved from their requests.
     pub fn lock(&mut self, manifest: &Manifest, previous: Option<&Lockfile>, update: bool) -> Result<Lockfile> {
         let mut lock = Lockfile::new();
         for p in previous.map(|p| p.packages.as_slice()).unwrap_or_default() {
@@ -190,63 +257,113 @@ impl<'a> Resolver<'a> {
             lock.direct.insert(key.clone(), spm_core::lock::DirectDep { package: id, requested });
         }
         self.direct = lock.direct.values().map(|d| d.package.clone()).collect();
-        let mut queue: VecDeque<PackageId> = lock.direct.values().map(|d| d.package.clone()).collect();
-        let mut seen = BTreeSet::new();
-        while let Some(id) = queue.pop_front() {
-            if !seen.insert(id.clone()) {
+
+        // Walk the file graph.
+        let mut queue: VecDeque<(PackageId, String)> = VecDeque::new();
+        for id in self.direct.clone() {
+            let (pristine, _) = self.store.pristine(&id)?;
+            for f in solidity_files(&pristine) {
+                if !is_excluded(&f) {
+                    queue.push_back((id.clone(), f));
+                }
+            }
+        }
+        let mut seen: BTreeSet<(PackageId, String)> = BTreeSet::new();
+        let mut acc: BTreeMap<PackageId, Acc> = BTreeMap::new();
+        let mut announced = BTreeSet::new();
+        while let Some((id, file)) = queue.pop_front() {
+            if !seen.insert((id.clone(), file.clone())) {
                 continue;
             }
-            let locked = match previous.and_then(|p| p.get(&id)) {
-                Some(p) => p.clone(),
-                None => self.lock_package(&id)?,
+            if announced.insert(id.clone()) && previous.and_then(|p| p.get(&id)).is_none() {
+                self.log(format!("  resolving {id}"));
+            }
+            let fr = self.resolve_file(&id, &file)?;
+            let mut targets = fr.targets.clone();
+            // Resolutions already in the lockfile are frozen.
+            if let Some(prev) = previous.and_then(|p| p.get(&id)).and_then(|p| p.imports.get(&file)) {
+                for (k, v) in prev {
+                    targets.insert(k.clone(), v.clone());
+                }
+            }
+            let a = acc.entry(id.clone()).or_default();
+            a.unresolved.extend(fr.unresolved.iter().map(|u| format!("{file}: {u}")));
+            a.phantom.extend(fr.phantom.iter().map(|u| format!("{file}: {u}")));
+            let mut next = Vec::new();
+            for (imp, mut t) in targets {
+                t.package = self.claim(t.package.clone());
+                next.push((t.package.clone(), t.path.clone()));
+                let a = acc.get_mut(&id).unwrap();
+                if t.package != id {
+                    a.deps.insert(t.package.clone());
+                }
+                a.imports.entry(file.clone()).or_default().insert(imp, t);
+            }
+            next.extend(fr.local.iter().map(|l| (id.clone(), l.clone())));
+            for (pid, path) in next {
+                let (dir, _) = self.store.pristine(&pid)?;
+                if dir.join(&path).is_file() {
+                    queue.push_back((pid, path));
+                }
+            }
+        }
+        self.save_caches()?;
+
+        // Assemble packages.
+        for (id, a) in acc {
+            let deps: Vec<PackageId> = a.deps.into_iter().collect();
+            if let Some(prev) = previous.and_then(|p| p.get(&id))
+                && prev.imports == a.imports
+                && prev.deps == deps
+            {
+                lock.packages.push(prev.clone());
+                continue;
+            }
+            // Direct dependencies must be released commits; a dependency of a dependency that
+            // isn't is accepted with a warning and recorded, since the user can't fix it short of
+            // forking it.
+            let mut unreleased = previous.and_then(|p| p.get(&id)).and_then(|p| p.unreleased.clone());
+            if unreleased.is_none()
+                && id.is_github()
+                && let Err(e) = self.store.check_reachable(&id)
+            {
+                if self.direct.contains(&id) {
+                    return Err(e);
+                }
+                self.log(format!("    warning: {e:#} (a dependency of a dependency: accepted and recorded in spm.lock)"));
+                unreleased = Some(format!("{e:#}"));
+            }
+            let (pristine, integrity) = self.store.pristine(&id)?;
+            let mut unresolved = a.unresolved;
+            unresolved.sort();
+            unresolved.dedup();
+            for u in &unresolved {
+                self.log(format!("    warning: unresolved import in {id}: {u}"));
+            }
+            let mut locked = LockedPackage {
+                id: id.clone(),
+                pristine: spm_core::tree_hash(&pristine)?,
+                installed: String::new(),
+                integrity,
+                deps,
+                unresolved,
+                unreleased,
+                phantom: a.phantom,
+                imports: a.imports,
             };
-            queue.extend(locked.deps.iter().cloned());
+            locked.installed = install::installed_hash(self.store, &locked)?;
             lock.packages.push(locked);
         }
         lock.packages.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(lock)
     }
+}
 
-    fn lock_package(&mut self, id: &PackageId) -> Result<LockedPackage> {
-        self.log(format!("  locking {id}"));
-        // Direct dependencies must be released commits; a dependency of a dependency that isn't is
-        // accepted with a warning and recorded, since the user can't fix it short of forking.
-        let mut unreleased = None;
-        if id.is_github()
-            && let Err(e) = self.store.check_reachable(id)
-        {
-            if self.direct.contains(id) {
-                return Err(e);
-            }
-            self.log(format!("    warning: {e:#} (a dependency of a dependency: accepted and recorded in spm.lock)"));
-            unreleased = Some(format!("{e:#}"));
-        }
-        let mut res = self.resolve_package(id)?;
-        // Merge packages reached under another name for the same commit.
-        for targets in res.imports.values_mut() {
-            for t in targets.values_mut() {
-                t.package = self.claim(t.package.clone());
-            }
-        }
-        res.deps = res.deps.into_iter().map(|d| self.claim(d)).filter(|d| d != id).collect();
-        let (pristine, integrity) = self.store.pristine(id)?;
-        let mut locked = LockedPackage {
-            id: id.clone(),
-            pristine: spm_core::tree_hash(&pristine)?,
-            installed: String::new(),
-            integrity,
-            deps: res.deps.into_iter().collect(),
-            unresolved: res.unresolved,
-            unreleased,
-            phantom: res.phantom,
-            imports: res.imports,
-        };
-        for u in &locked.unresolved {
-            self.log(format!("    warning: unresolved import in {id}: {u}"));
-        }
-        locked.installed = install::installed_hash(self.store, &locked)?;
-        Ok(locked)
-    }
+#[derive(Serialize, Deserialize)]
+struct CacheFile {
+    spm: u32,
+    forge_resolver: String,
+    files: BTreeMap<String, FileRes>,
 }
 
 /// Every `.sol` file under `dir`, relative and `/`-separated, sorted.
