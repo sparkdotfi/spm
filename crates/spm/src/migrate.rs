@@ -7,7 +7,13 @@
 //!    current checkout. Imports that reach into nested submodules make those packages direct
 //!    dependencies too.
 //! 4. `spm.lock` is written and `lib/` installed.
-//! 5. Each project import that must change is reported; with `apply` it is rewritten.
+//! 5. Each project import that must change is recorded in `spm-migrate.json`.
+//!
+//! Then, unless `keep_existing`, the migration is finished automatically ([`Finish`]): imports
+//! are rewritten, the submodules removed, `remappings` / `include_paths` dropped from
+//! `foundry.toml` and `auto_detect_remappings = false` set, `remappings.txt` deleted, spm's folders
+//! added to `.gitignore`, and `check` run. Because that edits the project, it requires the tracked
+//! files to be committed first, so git can always undo it. Nothing is committed.
 
 use crate::project::{self, SourceFile};
 use anyhow::{Context, Result};
@@ -41,17 +47,45 @@ pub struct MigrateReport {
     pub edits: Vec<Edit>,
     /// Whether `edits` were applied, and to how many files.
     pub applied: Option<usize>,
+    /// The automatic finish; `None` with `keep_existing`.
+    pub finish: Option<Finish>,
 }
 
-pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<MigrateReport> {
+/// What finishing the migration changed in the project.
+#[derive(Debug, Default)]
+pub struct Finish {
+    pub removed_submodules: Vec<String>,
+    /// Changes made to `foundry.toml`, in words.
+    pub foundry_toml: Vec<String>,
+    pub removed_remappings_txt: bool,
+    /// Lines added to `.gitignore`.
+    pub gitignore: Vec<String>,
+    /// `spm check` on the finished project.
+    pub check: crate::CheckReport,
+}
+
+/// Migrate the project at `root`. With `keep_existing`, the project's own files are left as they
+/// are: only `spm.toml`, `spm.lock`, `lib/github`, `lib/npm` and `spm-migrate.json` are written.
+pub fn migrate(store: &Store, root: &Path, keep_existing: bool) -> Result<MigrateReport> {
+    if !keep_existing {
+        ensure_committed(root)?;
+    }
     let mounts = top_level_submodules(root)?;
+    for m in &mounts {
+        anyhow::ensure!(
+            !matches!(m.path.as_str(), "lib/github" | "lib/npm"),
+            "submodule {} is where spm installs packages; move it before migrating",
+            m.path
+        );
+    }
     let (local_sources, resolved_in_place) = register_local(store, root);
     let files = project::source_files(root)?;
     let plan = plan(store, root, &mounts, &files)?;
     let manifest = manifest_for(root, &plan.needed)?;
     let outcome = crate::lock(store, root, &manifest, false)?;
     manifest.save(root)?;
-    let applied = record_and_apply(root, &files, &plan.edits, apply)?;
+    let applied = record_and_apply(root, &files, &plan.edits, !keep_existing)?;
+    let finish = if keep_existing { None } else { Some(finish(store, root, &mounts)?) };
     Ok(MigrateReport {
         local_sources,
         resolved_in_place,
@@ -61,7 +95,126 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<MigrateReport>
         unresolved: plan.unresolved,
         edits: plan.edits,
         applied,
+        finish,
     })
+}
+
+/// The full migration edits the project, so its tracked files must be committed: then git can
+/// always undo it. Untracked files and dirty submodule contents don't count.
+fn ensure_committed(root: &Path) -> Result<()> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty"])
+        .output()
+        .context("running git status")?;
+    anyhow::ensure!(out.status.success(), "{} is not a git repository", root.display());
+    let changed = String::from_utf8_lossy(&out.stdout);
+    anyhow::ensure!(
+        changed.trim().is_empty(),
+        "the project has uncommitted changes; commit or stash them first (migrating edits the project, and git is how you undo it), or pass --keep-existing:\n{}",
+        changed.trim_end()
+    );
+    Ok(())
+}
+
+/// Step 6: finish the migration (see the module docs).
+fn finish(store: &Store, root: &Path, mounts: &[Mount]) -> Result<Finish> {
+    let mut f = Finish::default();
+    // Submodules: deinit, remove from the index, .gitmodules and the working tree, and drop their
+    // git directories.
+    let git_dir = git(root, &["rev-parse", "--absolute-git-dir"])?;
+    let names = git(root, &["config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]).unwrap_or_default();
+    for m in mounts {
+        git(root, &["submodule", "deinit", "-q", "-f", "--", &m.path])?;
+        git(root, &["rm", "-q", "-f", "--", &m.path])?;
+        let name = names
+            .lines()
+            .find_map(|l| l.strip_suffix(&format!(" {}", m.path)).and_then(|k| k.strip_prefix("submodule.")).and_then(|k| k.strip_suffix(".path")))
+            .unwrap_or(&m.path);
+        let _ = std::fs::remove_dir_all(Path::new(&git_dir).join("modules").join(name));
+        f.removed_submodules.push(m.path.clone());
+    }
+    let gm = root.join(".gitmodules");
+    if gm.is_file() && std::fs::read_to_string(&gm)?.trim().is_empty() {
+        git(root, &["rm", "-q", "-f", "--", ".gitmodules"])?;
+    }
+    // foundry.toml and remappings.txt.
+    f.foundry_toml = edit_foundry_toml(root)?;
+    let rt = root.join("remappings.txt");
+    if rt.is_file() {
+        if git(root, &["rm", "-q", "-f", "--", "remappings.txt"]).is_err() {
+            std::fs::remove_file(&rt)?;
+        }
+        f.removed_remappings_txt = true;
+    }
+    // .gitignore: spm's generated folders (not all of lib/: projects may commit files there).
+    let gi = root.join(".gitignore");
+    let existing = std::fs::read_to_string(&gi).unwrap_or_default();
+    let have: Vec<&str> = existing.lines().map(str::trim).collect();
+    let missing: Vec<&str> = ["lib/github/", "lib/npm/", "lib/.spm-state.json"].into_iter().filter(|l| !have.contains(l)).collect();
+    if !missing.is_empty() {
+        let mut s = existing.clone();
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str("\n# spm: generated from spm.lock by `spm install`\n");
+        for l in &missing {
+            s.push_str(l);
+            s.push('\n');
+        }
+        std::fs::write(&gi, s)?;
+        f.gitignore = missing.iter().map(|s| s.to_string()).collect();
+    }
+    f.check = crate::check(store, root, false)?;
+    Ok(f)
+}
+
+/// Remove `remappings` and `include_paths` from every profile and set
+/// `auto_detect_remappings = false`, keeping the rest of the file (comments, order) as it is.
+fn edit_foundry_toml(root: &Path) -> Result<Vec<String>> {
+    let path = root.join("foundry.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
+    let mut changes = Vec::new();
+    if let Some(profiles) = doc.get_mut("profile").and_then(|p| p.as_table_like_mut()) {
+        for (name, prof) in profiles.iter_mut() {
+            let Some(t) = prof.as_table_like_mut() else { continue };
+            for key in ["remappings", "include_paths"] {
+                if t.remove(key).is_some() {
+                    changes.push(format!("removed `{key}` from [profile.{}]", name.get()));
+                }
+            }
+        }
+    }
+    let profiles = doc.entry("profile").or_insert_with(|| {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        toml_edit::Item::Table(t)
+    });
+    let default = profiles
+        .as_table_like_mut()
+        .context("foundry.toml: `profile` is not a table")?
+        .entry("default")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let table = default.as_table_like_mut().context("foundry.toml: `profile.default` is not a table")?;
+    if table.get("auto_detect_remappings").and_then(|v| v.as_bool()) != Some(false) {
+        let mut v = toml_edit::Value::from(false);
+        v.decor_mut().set_suffix("  # spm: imports are relative; no remappings");
+        table.insert("auto_detect_remappings", toml_edit::Item::Value(v));
+        changes.push("set `auto_detect_remappings = false` in [profile.default]".into());
+    }
+    if !changes.is_empty() {
+        std::fs::write(&path, doc.to_string())?;
+    }
+    Ok(changes)
+}
+
+/// Run git in `dir`; stdout on success.
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    anyhow::ensure!(out.status.success(), "git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// Step 1: the project's own submodules (pinned commits), which must be checked out.

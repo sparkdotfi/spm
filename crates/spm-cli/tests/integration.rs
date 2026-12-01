@@ -290,27 +290,77 @@ fn remove_reports_imports_into_the_removed_dependency() {
 
 // ---------- migrate ----------
 
-/// A submodule-based project using `acme/lib` through a remapping.
+/// A submodule-based project using `acme/lib` through a remapping, with a `remappings.txt` and
+/// a comment in `foundry.toml` (which a migration must keep).
 fn submodule_project<'a>(w: &'a World, name: &str, l: &str) -> Repo<'a> {
     let p = w.project(name);
-    p.write("foundry.toml", "[profile.default]\nsrc = \"src\"\nlibs = [\"lib\"]\nremappings = [\"lib-x/=lib/lib/src/\"]\n");
+    p.write(
+        "foundry.toml",
+        "# project settings\n[profile.default]\nsrc = \"src\"\nlibs = [\"lib\"]\nsolc = \"0.8.30\"\nevm_version = \"cancun\"\nremappings = [\"lib-x/=lib/lib/src/\"]\n\n[profile.ci]\ninclude_paths = [\"lib\"]\n",
+    );
+    p.write("remappings.txt", "lib-x/=lib/lib/src/\n");
+    p.write(".gitignore", "out/\ncache/\n");
     p.write("src/P.sol", &sol("import { Lib } from \"lib-x/Lib.sol\";\n\ncontract P is Lib {}"));
     p.submodule("lib/lib", "acme", "lib", l);
     p.commit("project");
     p
 }
 
+/// By default `spm migrate` finishes the job: imports rewritten, submodules removed, foundry.toml
+/// and remappings.txt cleaned up, .gitignore updated, and the project passes `spm check`.
 #[test]
-fn migrate_writes_manifest_lock_and_relative_imports_in_place() {
+fn migrate_completes_the_migration() {
     let w = World::new();
     let (_, l) = lib(&w);
     let p = submodule_project(&w, "p", &l);
-    let out = p.spm(&["migrate", "--apply"]).ok();
+    let out = p.spm(&["migrate"]).ok();
     assert!(out.contains("using 2 local submodule checkout(s), 2 clean enough to resolve in place"), "{out}");
+    assert!(out.contains("spm check: ok"), "{out}");
     assert!(p.read("spm.toml").contains(&format!("commit = \"{l}\"")));
     assert!(p.read("spm.lock").contains(&format!("github/acme/lib@{l}")));
     let src = p.read("src/P.sol");
     assert!(src.contains(&quoted(&format!("../{}/src/Lib.sol", Repo::lib_dir("acme", "lib", &l)))), "{src}");
+    // Submodules gone: working tree, index, .gitmodules and git directory.
+    assert!(!p.dir.join("lib/lib").exists());
+    assert!(!p.dir.join(".gitmodules").exists());
+    assert!(!p.dir.join(".git/modules/lib/lib").exists());
+    assert!(!p.git(&["ls-files", "-s"]).contains("160000"));
+    // foundry.toml: remappings and include_paths gone, auto-detection off, the rest kept.
+    let ft = p.read("foundry.toml");
+    assert!(!ft.contains("remappings = [") && !ft.contains("include_paths"), "{ft}");
+    assert!(ft.contains("auto_detect_remappings = false"), "{ft}");
+    assert!(ft.contains("# project settings") && ft.contains("evm_version = \"cancun\""), "{ft}");
+    assert!(!p.dir.join("remappings.txt").exists());
+    let gi = p.read(".gitignore");
+    assert!(gi.starts_with("out/\ncache/\n") && gi.contains("lib/github/\nlib/npm/\nlib/.spm-state.json\n"), "{gi}");
+    // Nothing is committed: the migration is left for review.
+    assert!(!p.git(&["status", "--porcelain"]).is_empty());
+}
+
+/// The full migration edits the project, so it refuses to run over uncommitted changes.
+#[test]
+fn migrate_requires_committed_changes() {
+    let w = World::new();
+    let (_, l) = lib(&w);
+    let p = submodule_project(&w, "p", &l);
+    p.write("src/P.sol", &sol("import { Lib } from \"lib-x/Lib.sol\";\n\ncontract P is Lib { uint x; }"));
+    let out = p.spm(&["migrate"]).err();
+    assert!(out.contains("uncommitted changes") && out.contains("src/P.sol"), "{out}");
+    assert!(!p.dir.join("spm.lock").exists());
+}
+
+/// `--keep-existing` writes spm.toml, spm.lock, lib/ and the report, and nothing else.
+#[test]
+fn migrate_keep_existing_leaves_the_project_untouched() {
+    let w = World::new();
+    let (_, l) = lib(&w);
+    let p = submodule_project(&w, "p", &l);
+    let before = (p.read("src/P.sol"), p.read("foundry.toml"), p.read(".gitmodules"), p.read(".gitignore"), p.read("remappings.txt"));
+    let out = p.spm(&["migrate", "--keep-existing"]).ok();
+    assert!(out.contains("kept the project as it is"), "{out}");
+    assert_eq!(before, (p.read("src/P.sol"), p.read("foundry.toml"), p.read(".gitmodules"), p.read(".gitignore"), p.read("remappings.txt")));
+    assert!(p.dir.join("lib/lib/src/Lib.sol").exists());
+    assert!(p.dir.join("spm.lock").exists() && p.dir.join("spm-migrate.json").exists());
 }
 
 #[test]
@@ -318,10 +368,10 @@ fn migrate_with_a_dirty_submodule_falls_back_to_the_store_with_the_same_lockfile
     let w = World::new();
     let (_, l) = lib(&w);
     let clean = submodule_project(&w, "clean", &l);
-    clean.spm_with(&["migrate"], "a").ok();
+    clean.spm_with(&["migrate", "--keep-existing"], "a").ok();
     let dirty = submodule_project(&w, "dirty", &l);
     std::fs::write(dirty.dir.join("lib/lib/untracked.txt"), "x").unwrap();
-    let out = dirty.spm_with(&["migrate"], "b").ok();
+    let out = dirty.spm_with(&["migrate", "--keep-existing"], "b").ok();
     assert!(out.contains("2 local submodule checkout(s), 1 clean enough"), "{out}");
     assert_eq!(clean.read("spm.lock"), dirty.read("spm.lock"));
 }

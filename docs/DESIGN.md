@@ -230,7 +230,7 @@ The hash is always computed over the **extracted tree**, never over the archive 
 | `spm why <package-id>` | show the dependency chain that requires a package |
 | `spm gc [--keep <project>...]` | remove from the store everything not used by this project's `spm.lock` or the `--keep` projects' (pristine and built trees, views, caches, and git caches of unused repositories) |
 | `spm check` | verify the project rules (§4) and, after a build, that metadata contains no remappings |
-| `spm migrate` | turn a submodule-plus-remappings project into `spm.toml`/`spm.lock`, and report (not rewrite) the user imports that must change |
+| `spm migrate [--keep-existing]` | convert a submodule-plus-remappings project completely: lock and install, rewrite the project's imports, remove the submodules, drop `remappings`/`include_paths` from `foundry.toml` and set `auto_detect_remappings = false`, delete `remappings.txt`, update `.gitignore`, run `check`. Requires committed tracked files; never commits. `--keep-existing` only writes `spm.toml`, `spm.lock`, `lib/` and the import report |
 
 `spm check` verifies:
 - `foundry.toml` has `auto_detect_remappings = false`, no `remappings`, and no `include_paths`; there is no `remappings.txt`

@@ -67,12 +67,15 @@ enum Cmd {
         #[arg(long)]
         keep: Vec<PathBuf>,
     },
-    /// Convert a submodule + remappings project: write spm.toml/spm.lock, install, and report
-    /// (or with --apply, rewrite) the project's imports.
+    /// Convert a git-submodule + remappings project, completely: write spm.toml and spm.lock,
+    /// install lib/, rewrite the project's imports, remove the submodules, drop remappings from
+    /// foundry.toml (and set auto_detect_remappings = false), delete remappings.txt, update
+    /// .gitignore, and run `spm check`. Requires the project's tracked files to be committed.
     Migrate {
-        /// Rewrite the project's own imports to the new paths (a one-time migration aid).
+        /// Leave the project's own files as they are: only write spm.toml, spm.lock, lib/ and
+        /// spm-migrate.json (the import changes), for review before migrating for real.
         #[arg(long)]
-        apply: bool,
+        keep_existing: bool,
     },
 }
 
@@ -187,8 +190,8 @@ fn run() -> Result<()> {
                 r.bytes as f64 / 1e6
             );
         }
-        Cmd::Migrate { apply } => {
-            let r = spm::migrate(&store, &root, apply)?;
+        Cmd::Migrate { keep_existing } => {
+            let r = spm::migrate(&store, &root, keep_existing)?;
             println!("using {} local submodule checkout(s), {} clean enough to resolve in place", r.local_sources, r.resolved_in_place);
             print_retarget(&r.outcome);
             println!("\nwrote spm.toml ({} direct dependencies) and spm.lock ({} packages)", r.direct_dependencies, r.outcome.lock.packages.len());
@@ -201,13 +204,35 @@ fn run() -> Result<()> {
                     println!("  {u}");
                 }
             }
-            match r.applied {
-                Some(files) => println!("rewrote {} import(s) in {files} file(s) (listed in spm-migrate.json)", r.edits.len()),
-                None => println!("{} project import(s) must change; they are listed in spm-migrate.json (rerun with --apply to rewrite them)", r.edits.len()),
+            match &r.finish {
+                Some(f) => {
+                    println!("rewrote {} import(s) in {} file(s) (listed in spm-migrate.json)", r.edits.len(), r.applied.unwrap_or(0));
+                    println!("removed {} submodule(s): {}", f.removed_submodules.len(), f.removed_submodules.join(", "));
+                    for c in &f.foundry_toml {
+                        println!("foundry.toml: {c}");
+                    }
+                    if f.removed_remappings_txt {
+                        println!("deleted remappings.txt");
+                    }
+                    if !f.gitignore.is_empty() {
+                        println!(".gitignore: added {}", f.gitignore.join(", "));
+                    }
+                    for w in &f.check.warnings {
+                        println!("warning: {w}");
+                    }
+                    for p in &f.check.problems {
+                        println!("problem: {p}");
+                    }
+                    if f.check.ok() {
+                        println!("spm check: ok");
+                    }
+                    println!("\nnext: run `forge build`, review `git status`, and commit");
+                }
+                None => {
+                    println!("{} project import(s) must change; they are listed in spm-migrate.json", r.edits.len());
+                    println!("kept the project as it is (--keep-existing); run `spm migrate` without it to finish the migration");
+                }
             }
-            println!(
-                "\nto finish:\n  1. remove the git submodules (`git rm` each, delete .gitmodules) and add `lib/` to .gitignore\n  2. in foundry.toml: delete `remappings`, add `auto_detect_remappings = false`; delete remappings.txt\n  3. run `spm check` and `forge build`"
-            );
             print_duplicates(&r.outcome.lock);
         }
     }

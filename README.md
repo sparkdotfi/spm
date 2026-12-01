@@ -139,7 +139,20 @@ is in the lockfile, its resolution is frozen; only `spm update` re-resolves.
 
 ## Getting started
 
-Requirements: **Rust 1.100** (pinned in `rust-toolchain.toml`; forge v1.10.1's crates need it),
+**Prebuilt binaries.** Each tagged release (`v*`) has binaries for Linux (x86_64, ARM64) and macOS
+(Apple Silicon, Intel) on the [Releases](https://github.com/sparkdotfi/spm/releases) page:
+
+```sh
+shasum -a 256 -c spm-v0.1.0-aarch64-apple-darwin.tar.gz.sha256   # pick your platform
+tar -xzf spm-v0.1.0-aarch64-apple-darwin.tar.gz
+sudo mv spm-v0.1.0-aarch64-apple-darwin/spm /usr/local/bin/      # or anywhere on your PATH
+spm --version
+```
+
+On macOS, if Gatekeeper blocks the unsigned binary: `xattr -d com.apple.quarantine "$(which spm)"`.
+You still need `git` and `curl` on `PATH`.
+
+**From source.** Requirements: **Rust 1.100** (pinned in `rust-toolchain.toml`; forge v1.10.1's crates need it),
 **`git`** and **`curl`** on `PATH`. Tested on Linux; macOS is expected to work but is untested.
 
 ```sh
@@ -219,19 +232,30 @@ uses a store at a time; a second one waits for the first to finish.
 
 ```sh
 git submodule update --init --recursive   # spm reads your current checkout
-spm migrate                               # writes spm.toml + spm.lock, installs lib/, lists import changes in spm-migrate.json
-spm migrate --apply                       # ...and rewrites your project's imports (a one-time aid)
+git status                                # commit or stash first: migrating edits the project
+spm migrate                               # migrate completely
+spm migrate --keep-existing               # or: only write spm.toml, spm.lock, lib/ and spm-migrate.json, for review
 ```
 
-`migrate` turns your submodules (at their pinned commits) into direct dependencies. It resolves
-your imports exactly as your current forge build does, and promotes any nested submodule you import
-directly to a direct dependency. It reuses your existing submodule checkouts instead of downloading
-them again, so a first migration takes seconds to a minute.
+`spm migrate` does the whole migration:
 
-Then finish by hand:
-1. remove the submodules (`git rm` each, delete `.gitmodules`) and add `lib/` to `.gitignore`;
-2. in `foundry.toml`, delete `remappings` and add `auto_detect_remappings = false`; delete `remappings.txt`;
-3. run `spm check` and `forge build`.
+1. turns your submodules (at their pinned commits) into direct dependencies, and promotes any nested
+   submodule you import directly to a direct dependency;
+2. resolves your imports exactly as your current forge build does, writes `spm.toml` and
+   `spm.lock`, and installs `lib/`. It reuses your submodule checkouts instead of downloading them
+   again, so this takes seconds to a minute;
+3. rewrites your imports to relative paths (every change is listed in `spm-migrate.json`);
+4. removes the submodules (working tree, index, `.gitmodules` and their git directories);
+5. removes `remappings` and `include_paths` from `foundry.toml`, sets
+   `auto_detect_remappings = false`, and deletes `remappings.txt`, keeping the rest of `foundry.toml`
+   (comments and order) as it is;
+6. adds `lib/github/`, `lib/npm/` and `lib/.spm-state.json` to `.gitignore` (not all of `lib/`,
+   in case you commit other files there);
+7. runs `spm check`.
+
+It never commits. Run `forge build`, review `git status`, and commit. Because it edits the project,
+it refuses to start while tracked files have uncommitted changes, so `git checkout`/`git reset`
+can always undo it. `--keep-existing` leaves your project's own files exactly as they are.
 
 Review a migration like a dependency upgrade. Today's remappings may have been compiling some
 dependencies against versions they never pinned; under spm each uses its own pins. Every
@@ -290,8 +314,6 @@ but has not been tested.
   `--release`.
 - **Network access goes through `curl` and `git`** instead of a Rust HTTP client. Fine on Linux;
   worth replacing before forge integration.
-- **Migrations end with manual steps** (removing submodules, editing `foundry.toml`), which
-  `migrate` could automate.
 - **No tests build with a real solc or forge yet**: the end-to-end suite stops at the lockfile and
   `lib/`. A separate CI job that compiles is planned.
 - **Not supported:** git LFS, npm alias specs (`npm:`), and symlinked Solidity files or folders
