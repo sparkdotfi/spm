@@ -8,7 +8,13 @@ use sha2::{Digest, Sha512};
 use std::io::Read;
 use std::path::Path;
 
-pub const REGISTRY: &str = "https://registry.npmjs.org";
+pub const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org";
+
+/// The npm registry: `SPM_NPM_REGISTRY` when set (a mirror, or a `file://` directory in tests),
+/// else the public registry.
+pub fn registry() -> String {
+    std::env::var("SPM_NPM_REGISTRY").unwrap_or_else(|_| DEFAULT_REGISTRY.to_string()).trim_end_matches('/').to_string()
+}
 
 /// Registry document for one package (only what spm needs).
 pub struct Packument {
@@ -26,7 +32,7 @@ impl Packument {
             "3",
             "-H",
             "Accept: application/vnd.npm.install-v1+json",
-            &format!("{REGISTRY}/{enc}"),
+            &format!("{}/{enc}", registry()),
         ]))
         .with_context(|| format!("fetching npm package {name}"))?;
         Ok(Self { name: name.to_string(), json: serde_json::from_slice(&body)? })

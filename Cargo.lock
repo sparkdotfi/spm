@@ -5516,12 +5516,17 @@ name = "spm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
+ "flate2",
  "serde_json",
+ "sha2 0.10.9",
  "spm-core",
  "spm-resolve",
  "spm-rewrite",
  "spm-source",
+ "tar",
+ "tempfile",
  "toml",
  "walkdir",
 ]
