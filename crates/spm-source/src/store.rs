@@ -11,7 +11,6 @@ use crate::git::{Reachability, RemoteRefs, Repo};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use spm_core::PackageId;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub struct Store {
@@ -128,7 +127,6 @@ impl Store {
             };
             match crate::github::parse_url(url, Some((org, repo))) {
                 Ok((o, r)) => {
-                    let (o, r) = self.canonical(&o, &r);
                     meta.mounts.push(Mount { path: l.path.clone(), id: PackageId::github(&o, &r, &l.commit) });
                 }
                 Err(e) => meta.skipped.push(format!("{}: {e}", l.path)),
@@ -137,24 +135,6 @@ impl Store {
         std::fs::create_dir_all(meta_file.parent().unwrap())?;
         std::fs::write(&meta_file, serde_json::to_string_pretty(&meta)?)?;
         Ok(meta.mounts)
-    }
-
-    /// Canonical repository name, cached per machine (see [`crate::github::canonical`]).
-    pub fn canonical(&self, org: &str, repo: &str) -> (String, String) {
-        let file = self.root.join("meta").join("canonical.json");
-        let mut map: BTreeMap<String, String> =
-            std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let key = format!("{}/{}", org.to_lowercase(), repo.to_lowercase());
-        if let Some(v) = map.get(&key)
-            && let Some((o, r)) = v.split_once('/')
-        {
-            return (o.to_string(), r.to_string());
-        }
-        let (o, r) = crate::github::canonical(org, repo);
-        map.insert(key, format!("{o}/{r}"));
-        let _ = std::fs::create_dir_all(file.parent().unwrap());
-        let _ = std::fs::write(&file, serde_json::to_string_pretty(&map).unwrap_or_default());
-        (o, r)
     }
 
     /// The package with all its submodules mounted, recursively (see module docs).

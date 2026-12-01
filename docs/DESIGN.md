@@ -37,7 +37,8 @@ A package's identity is its source plus an exact version. Names are not deduplic
 
 - `<sha12>` is the first 12 hex characters of the commit. If two commits of the same repo in one graph share a prefix, that's a hard error. Names are never lengthened automatically, because that would make a folder's name depend on the rest of the graph.
 - Tags never appear in folder names: tags can be moved, and may not exist.
-- GitHub `org` and `repo` are **lowercased** (GitHub names are case-insensitive) and **canonicalised** at resolve time to the current name and casing GitHub reports, following redirects. Repos get renamed and transferred: `marsfoundation` → `sparkdotfi`, `makerdao` → `sky-ecosystem`, `morpho-labs` → `morpho-org` (see findings F2). Without this, `OpenZeppelin/...` and `openzeppelin/...`, or an old and a new organisation name, give one commit two folders. Once locked, a package ID never changes, even if the repo is renamed again later.
+- GitHub `org` and `repo` are **whatever they were claimed as**, lowercased: by the user in `spm.toml`, or by a parent package's `.gitmodules`. No GitHub API is needed.
+- **A commit is the same code under any name**, so within a lockfile the first claim of a commit wins: names already in the lockfile, then `spm.toml`, then dependencies. A renamed or transferred repository (`marsfoundation/x` vs `sparkdotfi/x`, findings F2/F15) reached at the same commit is therefore one package, not two copies with incompatible types.
 
 ### 3.1 Requesting a version
 
@@ -57,7 +58,7 @@ Whatever a request resolves to is frozen in the lockfile. `install` never resolv
 GitHub serves any commit in a repo's **fork network** under the parent repo's URL. Without a check, `github/OpenZeppelin/openzeppelin-contracts/<sha>` could be an attacker's fork commit.
 
 - **Direct dependencies:** the commit must be reachable from a tag or from the default branch of the named repo. This also enforces "no depending on unmerged work".
-- **Transitive dependencies:** the same rule by default. `--allow-unreleased-transitive` accepts a dependency of a dependency whose commit is on no tag or default branch, records it in the lockfile (`unreleased`), and `spm check` warns about it. A real case: `spark-gov-relay` pins `xchain-helpers` at a deleted-branch commit (findings F14). Through git alone, a deleted-branch commit is indistinguishable from a fork-network commit. The default is still open (§12).
+- **Dependencies of dependencies:** a commit on no tag or default branch is **accepted with a warning**, recorded in the lockfile (`unreleased`), and reported by `spm check`. The user can't fix someone else's pin short of forking, and the tool should curb behaviour without making existing packages unusable. A real case: `spark-gov-relay` pins `xchain-helpers` at a deleted-branch commit (findings F14). Through git alone, a deleted-branch commit is indistinguishable from a fork-network commit.
 - A commit that is only reachable through the fork network is always rejected.
 
 ## 4. Project layout and rules
@@ -223,7 +224,7 @@ The hash is always computed over the **extracted tree**, never over the archive 
 |---|---|
 | `spm add <source> [--tag|--release|--commit|--version]` | resolve, lock and install a direct dependency |
 | `spm remove <name>` | drop a direct dependency, then prune whatever is no longer needed |
-| `spm update [name]` | re-resolve direct dependencies to their requested refs (or the new default-branch tip) |
+| `spm update [name]` | re-resolve direct dependencies to their requested refs (or the new default-branch tip), and **point the project's imports at the new versions**: same path, new folder, same import style. Files that no longer exist in the new version are reported and left alone. `remove` reports imports into the removed package. |
 | `spm install` | rebuild `lib/` from the lockfile; never resolves |
 | `spm tree` | print the dependency graph |
 | `spm why <package-id>` | show the dependency chain that requires a package |
@@ -255,13 +256,16 @@ Each crate is usable on its own, so integrating with forge means wiring, not por
 
 Q42 is decided: see §6.1. Each package uses its own pins.
 
-Raised by the draft's acceptance runs (findings F13–F15):
+Decided after the draft's acceptance runs (findings F13–F15):
 
-1. **Rewrite every non-test file, or only what the project reaches?** Rewriting everything locks 43 packages for `spark-deployments`, of which the build uses 5 (F13). Option: resolve and rewrite only the files reachable from the project's `src/`, `test/` and `script/` imports, and recompute that set at `add`/`update`/`migrate` (and `spm sync`). `spm check` would flag an import of a file that hasn't been resolved yet. That's the `go mod tidy` model. The cost: the lockfile then depends on the project's imports, and importing a new dependency file means running `spm sync`.
-2. **Default for unreleased commits in dependencies of dependencies** (F14): strict (current), or warn-and-record by default?
-3. **Canonical names without API access** (F15): require a GitHub token for `add`/`update`, or keep a recorded rename table in the lockfile?
-4. **Changing a pin changes import paths in project code** (the folder name contains the commit). Should `spm align`/`update` offer to rewrite the project's imports as an explicit, opt-in step, as `migrate --apply` does?
-5. **Speed:** cold migrations take 6–8 minutes, dominated by building nested resolution views (hard-link copies of every submodule tree). Mounting only what forge's resolution needs, or caching per-package resolution tables across projects (they are context-free), should cut this substantially.
+- **Unreleased commits in dependencies of dependencies:** warn and record (§3.2).
+- **Repository names:** as claimed, merged by commit (§3).
+- **Changing a pin:** `spm update` rewrites the project's import paths (§10).
+
+Still open:
+
+1. **How much to rewrite.** Today: every non-test file of every package. That locks 43 packages for `spark-deployments`, of which its build uses 5 (F13). Proposed: every non-test file of each **direct** dependency, and only the files those reach in dependencies of dependencies. Because project code may only import direct dependencies (§4 rule 4), every import a user can write is already resolved. That means no sync step, and the lockfile still changes only when `spm.toml` does. Measured: `spark-deployments` 43 → 18 packages (22 → 4 npm), `diamond-pau` 61 → 46, `spark-spells` 73 → 54 (`research/repo-survey/reach_from_direct.py`).
+2. **Speed:** cold migrations take 6–8 minutes, dominated by building nested resolution views. Mounting only what forge's resolution needs, or caching per-package resolution tables across projects (they don't depend on the project), should cut this substantially.
 
 **Smaller open item:** bytecode equivalence verified for `spark-deployments` (identical) and `diamond-pau` (explained difference); `spark-spells` awaits the upstream bump.
 

@@ -44,7 +44,6 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
         }
         let url = paths.get(path).and_then(|n| urls.get(n)).with_context(|| format!("submodule {path} has no .gitmodules entry"))?;
         let (o, r) = spm_source::github::parse_url(url, None)?;
-        let (o, r) = store.canonical(&o, &r);
         mounts.push(Mount { path: path.to_string(), id: PackageId::github(&o, &r, m[1]) });
     }
     anyhow::ensure!(!mounts.is_empty(), "no git submodules found in {}", root.display());
@@ -61,9 +60,10 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
     let mut unresolved = Vec::new();
     let mut needed: BTreeMap<PackageId, String> = BTreeMap::new();
     for m in &mounts {
-        needed.insert(m.id.clone(), m.path.rsplit('/').next().unwrap().to_string());
+        let id = same_commit(&needed, m.id.clone());
+        needed.entry(id).or_insert_with(|| m.path.rsplit('/').next().unwrap().to_string());
     }
-    for dir in project_dirs(root) {
+    for dir in crate::imports::project_dirs(root) {
         for file in spm_resolve::solidity_files(&root.join(&dir)) {
             let file = format!("{dir}/{file}");
             let src = std::fs::read_to_string(root.join(&file))?;
@@ -76,6 +76,8 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
                 let Ok(rel) = abs.strip_prefix(root) else { continue };
                 let rel = rel.to_string_lossy().replace('\\', "/");
                 let Some((owner, inner)) = owner(store, &mounts, &rel)? else { continue };
+                // The same commit reached under another name (renamed repository) is one package.
+                let owner = same_commit(&needed, owner);
                 needed.entry(owner.clone()).or_insert_with(|| match &owner {
                     PackageId::Github { repo, .. } => repo.clone(),
                     PackageId::Npm { name, .. } => name.clone(),
@@ -143,18 +145,6 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
     Ok(())
 }
 
-/// Folders forge builds: src, test and script (from foundry.toml when set).
-fn project_dirs(root: &Path) -> Vec<String> {
-    let cfg: toml::Table = std::fs::read_to_string(root.join("foundry.toml")).ok().and_then(|s| s.parse().ok()).unwrap_or_default();
-    let prof = cfg.get("profile").and_then(|p| p.get("default"));
-    let get = |k: &str, d: &str| prof.and_then(|p| p.get(k)).and_then(|v| v.as_str()).unwrap_or(d).trim_end_matches('/').to_string();
-    let mut v = vec![get("src", "src"), get("test", "test"), get("script", "script")];
-    v.sort();
-    v.dedup();
-    v.retain(|d| root.join(d).is_dir());
-    v
-}
-
 /// Which package owns a project-relative path, walking submodule mounts. None = the project.
 fn owner(store: &Store, mounts: &[Mount], rel: &str) -> Result<Option<(PackageId, String)>> {
     for m in mounts {
@@ -163,4 +153,13 @@ fn owner(store: &Store, mounts: &[Mount], rel: &str) -> Result<Option<(PackageId
         }
     }
     Ok(None)
+}
+
+fn same_commit(needed: &BTreeMap<PackageId, String>, id: PackageId) -> PackageId {
+    let PackageId::Github { commit, .. } = &id else { return id };
+    needed
+        .keys()
+        .find(|k| matches!(k, PackageId::Github { commit: c, .. } if c == commit))
+        .cloned()
+        .unwrap_or(id)
 }

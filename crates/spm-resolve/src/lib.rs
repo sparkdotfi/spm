@@ -35,16 +35,15 @@ pub struct Resolver<'a> {
     npm: npm::Npm,
     /// Print progress to stderr.
     pub verbose: bool,
-    /// Accept transitive dependencies pinned to commits that are on no tag or default branch
-    /// (recorded in the lockfile). Direct dependencies are always held to the rule.
-    pub allow_unreleased_transitive: bool,
     direct: BTreeSet<PackageId>,
+    /// GitHub commit -> the package id it was first claimed as (see [`Resolver::claim`]).
+    by_commit: BTreeMap<String, PackageId>,
 }
 
 impl<'a> Resolver<'a> {
     pub fn new(store: &'a Store) -> Self {
         forge::isolate_environment(store);
-        Self { store, forge: forge::Forge::default(), npm: npm::Npm::default(), verbose: true, allow_unreleased_transitive: false, direct: BTreeSet::new() }
+        Self { store, forge: forge::Forge::default(), npm: npm::Npm::default(), verbose: true, direct: BTreeSet::new(), by_commit: BTreeMap::new() }
     }
 
     fn log(&self, msg: impl AsRef<str>) {
@@ -59,7 +58,6 @@ impl<'a> Resolver<'a> {
         if let Some(gh) = &spec.github {
             let (org, repo) = spm_source::github::parse_url(gh, None)
                 .or_else(|_| gh.split_once('/').map(|(o, r)| (o.to_string(), r.to_string())).context("expected org/repo"))?;
-            let (org, repo) = self.store.canonical(&org, &repo);
             let tag = spec.tag.as_deref().or(spec.release.as_deref());
             if spec.release.is_some() {
                 self.log(format!("note: `release` resolves through its tag; the Release itself isn't checked in this draft"));
@@ -73,6 +71,18 @@ impl<'a> Resolver<'a> {
             let name = spec.npm.as_deref().unwrap();
             let version = self.npm.select(name, spec.version.as_deref().unwrap_or("latest"))?;
             Ok(PackageId::npm(name, &version))
+        }
+    }
+
+    /// Repository names are whatever they were claimed as (by `spm.toml` or by a parent's
+    /// `.gitmodules`), lowercased. A commit identifies the same code under any name, so the first
+    /// claim of a commit wins: names already in the lockfile, then `spm.toml`, then dependencies.
+    /// This merges renamed or transferred repositories (`marsfoundation/x` vs `sparkdotfi/x`)
+    /// without asking GitHub.
+    pub fn claim(&mut self, id: PackageId) -> PackageId {
+        match &id {
+            PackageId::Github { commit, .. } => self.by_commit.entry(commit.clone()).or_insert(id).clone(),
+            PackageId::Npm { .. } => id,
         }
     }
 
@@ -159,6 +169,9 @@ impl<'a> Resolver<'a> {
     /// from their requests.
     pub fn lock(&mut self, manifest: &Manifest, previous: Option<&Lockfile>, update: bool) -> Result<Lockfile> {
         let mut lock = Lockfile::new();
+        for p in previous.map(|p| p.packages.as_slice()).unwrap_or_default() {
+            self.claim(p.id.clone());
+        }
         for (key, spec) in &manifest.dependencies {
             let requested = spec.requested();
             let reuse = previous.and_then(|p| p.direct.get(key)).filter(|d| !update && d.requested == requested);
@@ -169,6 +182,11 @@ impl<'a> Resolver<'a> {
                     self.resolve_spec(key, spec)?
                 }
             };
+            let claimed = self.claim(id.clone());
+            if claimed != id {
+                self.log(format!("note: `{key}` is the same commit as {claimed}; using that name"));
+            }
+            let id = claimed;
             lock.direct.insert(key.clone(), spm_core::lock::DirectDep { package: id, requested });
         }
         self.direct = lock.direct.values().map(|d| d.package.clone()).collect();
@@ -191,18 +209,26 @@ impl<'a> Resolver<'a> {
 
     fn lock_package(&mut self, id: &PackageId) -> Result<LockedPackage> {
         self.log(format!("  locking {id}"));
+        // Direct dependencies must be released commits; a dependency of a dependency that isn't is
+        // accepted with a warning and recorded, since the user can't fix it short of forking.
         let mut unreleased = None;
         if id.is_github()
             && let Err(e) = self.store.check_reachable(id)
         {
-            if !self.allow_unreleased_transitive || self.direct.contains(id) {
-                let hint = if self.direct.contains(id) { "" } else { " (a dependency of a dependency: pass --allow-unreleased-transitive to accept and record it)" };
-                return Err(e.context(format!("commit rule{hint}")));
+            if self.direct.contains(id) {
+                return Err(e);
             }
-            self.log(format!("    warning: accepting unreleased commit: {e}"));
+            self.log(format!("    warning: {e:#} (a dependency of a dependency: accepted and recorded in spm.lock)"));
             unreleased = Some(format!("{e:#}"));
         }
-        let res = self.resolve_package(id)?;
+        let mut res = self.resolve_package(id)?;
+        // Merge packages reached under another name for the same commit.
+        for targets in res.imports.values_mut() {
+            for t in targets.values_mut() {
+                t.package = self.claim(t.package.clone());
+            }
+        }
+        res.deps = res.deps.into_iter().map(|d| self.claim(d)).filter(|d| d != id).collect();
         let (pristine, integrity) = self.store.pristine(id)?;
         let mut locked = LockedPackage {
             id: id.clone(),

@@ -16,7 +16,7 @@ pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<usize> {
     let lock = Lockfile::load(root)?.ok_or_else(|| anyhow::anyhow!("no spm.lock"))?;
 
     for p in lock.packages.iter().filter(|p| p.unreleased.is_some()) {
-        println!("warning: {} is pinned to an unreleased commit (accepted with --allow-unreleased-transitive)", p.id);
+        println!("warning: {} is pinned to an unreleased commit (a dependency of a dependency; recorded in spm.lock)", p.id);
     }
 
     // foundry.toml / remappings.txt.

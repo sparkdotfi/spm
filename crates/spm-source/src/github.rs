@@ -48,21 +48,6 @@ pub fn fetch_url(org: &str, repo: &str) -> String {
     }
 }
 
-/// Canonical (current, lowercase) `org/repo`, following renames and transfers through the GitHub
-/// API when it is reachable. Falls back to the given name, lowercased. The result is frozen in the
-/// lockfile, so `install` never depends on it.
-pub fn canonical(org: &str, repo: &str) -> (String, String) {
-    let api = format!("https://api.github.com/repos/{org}/{repo}");
-    if let Ok(body) = crate::http_get(&api)
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
-        && let Some(full) = v.get("full_name").and_then(|f| f.as_str())
-        && let Some((o, r)) = full.split_once('/')
-    {
-        return (o.to_lowercase(), r.to_lowercase());
-    }
-    (org.to_lowercase(), repo.to_lowercase())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

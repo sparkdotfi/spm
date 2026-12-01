@@ -1,6 +1,7 @@
 //! `spm`: a Solidity package manager without remappings or git submodules.
 
 mod check;
+mod imports;
 mod migrate;
 
 use anyhow::{Context, Result, bail};
@@ -17,10 +18,6 @@ struct Cli {
     /// Project root (default: current directory).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
-    /// Accept dependencies of dependencies pinned to commits on no tag or default branch
-    /// (recorded in spm.lock). Direct dependencies always follow the rule.
-    #[arg(long, global = true)]
-    allow_unreleased_transitive: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -87,7 +84,6 @@ fn run() -> Result<()> {
     }
     .canonicalize()?;
     let store = Store::open()?;
-    ALLOW_UNRELEASED.store(cli.allow_unreleased_transitive, std::sync::atomic::Ordering::Relaxed);
     match cli.cmd {
         Cmd::Add { source, name, tag, release, commit, version } => {
             let (key, mut spec) = parse_source(&source)?;
@@ -156,15 +152,33 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-static ALLOW_UNRELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 pub fn relock_and_install(store: &Store, root: &std::path::Path, manifest: &Manifest, update: bool) -> Result<()> {
     let previous = Lockfile::load(root)?;
     let mut r = Resolver::new(store);
-    r.allow_unreleased_transitive = ALLOW_UNRELEASED.load(std::sync::atomic::Ordering::Relaxed);
     let lock = r.lock(manifest, previous.as_ref(), update)?;
     lock.save(root)?;
     spm_resolve::install::install(store, root, &lock, true)?;
+    // Point the project's imports at the new versions of changed direct dependencies.
+    if let Some(prev) = &previous {
+        let changes: Vec<(PackageId, Option<PackageId>)> = prev
+            .direct
+            .iter()
+            .filter_map(|(k, d)| match lock.direct.get(k) {
+                Some(n) if n.package == d.package => None,
+                Some(n) => Some((d.package.clone(), Some(n.package.clone()))),
+                None => Some((d.package.clone(), None)),
+            })
+            .collect();
+        if !changes.is_empty() {
+            let r = imports::retarget(root, &changes)?;
+            if r.rewritten > 0 {
+                println!("updated {} import(s) in {} file(s) to the new versions", r.rewritten, r.files);
+            }
+            for b in &r.broken {
+                println!("warning: {b}");
+            }
+        }
+    }
     Ok(())
 }
 
