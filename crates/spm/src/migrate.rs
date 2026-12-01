@@ -55,6 +55,11 @@ pub fn migrate(store: &Store, root: &Path, apply: bool) -> Result<()> {
         );
     }
 
+    // Every submodule checkout, at any depth, is a local source: its objects give pristine trees
+    // without downloads, and a clean one is the package's resolution view in place.
+    let (n_local, n_view) = register_local(store, root);
+    eprintln!("using {n_local} local submodule checkout(s), {n_view} clean enough to resolve in place");
+
     // Resolve the project's own imports with forge, in the current checkout.
     let mut edits = Vec::new();
     let mut unresolved = Vec::new();
@@ -168,4 +173,41 @@ fn same_commit(needed: &BTreeMap<PackageId, String>, id: PackageId) -> PackageId
         .find(|k| matches!(k, PackageId::Github { commit: c, .. } if c == commit))
         .cloned()
         .unwrap_or(id)
+}
+
+/// Register every submodule under `dir` (recursively) as a local source. Returns (registered,
+/// usable as views in place).
+fn register_local(store: &Store, dir: &Path) -> (usize, usize) {
+    fn walk(store: &Store, dir: &Path, counts: &mut (usize, usize)) -> bool {
+        let ls = Command::new("git").arg("-C").arg(dir).args(["ls-files", "-s"]).output();
+        let Ok(ls) = ls else { return false };
+        let mut all_ok = true;
+        for line in String::from_utf8_lossy(&ls.stdout).lines() {
+            let Some((meta, path)) = line.split_once('\t') else { continue };
+            let m: Vec<&str> = meta.split(' ').collect();
+            if m.first() != Some(&"160000") {
+                continue;
+            }
+            let (sha, child) = (m[1], dir.join(path));
+            if !child.join(".git").exists() {
+                all_ok = false;
+                continue;
+            }
+            let has = Command::new("git").arg("-C").arg(&child).args(["cat-file", "-e", &format!("{sha}^{{commit}}")]).status();
+            if !has.map(|s| s.success()).unwrap_or(false) {
+                all_ok = false;
+                continue;
+            }
+            let children_ok = walk(store, &child, counts);
+            let view_ok = children_ok && spm_source::git::is_pristine_checkout(&child, sha);
+            all_ok &= view_ok;
+            counts.0 += 1;
+            counts.1 += view_ok as usize;
+            store.add_local(sha, spm_source::store::LocalSource { dir: child, view_ok });
+        }
+        all_ok
+    }
+    let mut counts = (0, 0);
+    walk(store, dir, &mut counts);
+    counts
 }

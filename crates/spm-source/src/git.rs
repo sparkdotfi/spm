@@ -45,10 +45,16 @@ fn git(dir: &Path) -> Command {
 }
 
 fn init_bare(dir: &Path, url: &str) -> Result<()> {
+    // Idempotent: two threads may initialise the same repository (two commits of one repo).
     if !dir.join("HEAD").exists() {
         std::fs::create_dir_all(dir)?;
-        run(Command::new("git").args(["init", "-q", "--bare"]).arg(dir))?;
-        run(git(dir).args(["remote", "add", "origin", url]))?;
+        let _ = run(Command::new("git").args(["init", "-q", "--bare"]).arg(dir));
+    }
+    if git(dir).args(["remote", "get-url", "origin"]).output().map(|o| !o.status.success()).unwrap_or(true) {
+        let added = run(git(dir).args(["remote", "add", "origin", url]));
+        if added.is_err() && git(dir).args(["remote", "get-url", "origin"]).output().map(|o| !o.status.success()).unwrap_or(true) {
+            added?;
+        }
     }
     Ok(())
 }
@@ -113,45 +119,13 @@ impl Repo {
     /// Write the commit's tree (without submodules) into `dest`.
     pub fn extract(&self, sha: &str, dest: &Path) -> Result<()> {
         self.fetch_commit(sha)?;
-        let tar = run(git(&self.content).args(["archive", "--format=tar", sha]))?;
-        std::fs::create_dir_all(dest)?;
-        tar::Archive::new(&tar[..]).unpack(dest).with_context(|| format!("unpacking into {}", dest.display()))?;
-        Ok(())
+        archive_in(&self.content, sha, dest)
     }
 
     /// Submodules pinned in the commit, with their `.gitmodules` URLs.
     pub fn gitlinks(&self, sha: &str) -> Result<Vec<Gitlink>> {
         self.fetch_commit(sha)?;
-        let tree = run(git(&self.content).args(["ls-tree", "-r", "-z", sha]))?;
-        let mut links = Vec::new();
-        for entry in tree.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-            let e = String::from_utf8_lossy(entry);
-            let Some((meta, path)) = e.split_once('\t') else { continue };
-            let mut m = meta.split(' ');
-            if m.next() == Some("160000") {
-                let commit = m.nth(1).unwrap_or_default().to_string();
-                links.push(Gitlink { path: path.to_string(), commit, url: None });
-            }
-        }
-        if links.is_empty() {
-            return Ok(links);
-        }
-        let cfg = git(&self.content).args(["config", "--blob", &format!("{sha}:.gitmodules"), "--list"]).output()?;
-        let cfg = String::from_utf8_lossy(&cfg.stdout);
-        let mut by_name: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
-        for line in cfg.lines() {
-            let Some((k, v)) = line.split_once('=') else { continue };
-            let Some(k) = k.strip_prefix("submodule.") else { continue };
-            if let Some(name) = k.strip_suffix(".path") {
-                by_name.entry(name.to_string()).or_default().0 = Some(v.to_string());
-            } else if let Some(name) = k.strip_suffix(".url") {
-                by_name.entry(name.to_string()).or_default().1 = Some(v.to_string());
-            }
-        }
-        for l in &mut links {
-            l.url = by_name.values().find(|(p, _)| p.as_deref() == Some(&l.path)).and_then(|(_, u)| u.clone());
-        }
-        Ok(links)
+        gitlinks_in(&self.content, sha)
     }
 
     /// Is `sha` reachable from the default branch or a tag?
@@ -186,6 +160,63 @@ impl Repo {
         }
         Ok(Reachability::Unreachable)
     }
+}
+
+/// `git archive` of `sha` from any repository (bare store repo or a local checkout) into `dest`.
+/// Reads git objects only, so a dirty working tree doesn't matter.
+pub fn archive_in(repo_dir: &Path, sha: &str, dest: &Path) -> Result<()> {
+    let tar = run(git(repo_dir).args(["archive", "--format=tar", sha]))?;
+    std::fs::create_dir_all(dest)?;
+    tar::Archive::new(&tar[..]).unpack(dest).with_context(|| format!("unpacking into {}", dest.display()))?;
+    Ok(())
+}
+
+/// Submodules pinned in commit `sha` of any repository, with their `.gitmodules` URLs.
+pub fn gitlinks_in(repo_dir: &Path, sha: &str) -> Result<Vec<Gitlink>> {
+    let tree = run(git(repo_dir).args(["ls-tree", "-r", "-z", sha]))?;
+    let mut links = Vec::new();
+    for entry in tree.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let e = String::from_utf8_lossy(entry);
+        let Some((meta, path)) = e.split_once('\t') else { continue };
+        let mut m = meta.split(' ');
+        if m.next() == Some("160000") {
+            let commit = m.nth(1).unwrap_or_default().to_string();
+            links.push(Gitlink { path: path.to_string(), commit, url: None });
+        }
+    }
+    if links.is_empty() {
+        return Ok(links);
+    }
+    let cfg = git(repo_dir).args(["config", "--blob", &format!("{sha}:.gitmodules"), "--list"]).output()?;
+    let cfg = String::from_utf8_lossy(&cfg.stdout);
+    let mut by_name: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    for line in cfg.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some(k) = k.strip_prefix("submodule.") else { continue };
+        if let Some(name) = k.strip_suffix(".path") {
+            by_name.entry(name.to_string()).or_default().0 = Some(v.to_string());
+        } else if let Some(name) = k.strip_suffix(".url") {
+            by_name.entry(name.to_string()).or_default().1 = Some(v.to_string());
+        }
+    }
+    for l in &mut links {
+        l.url = by_name.values().find(|(p, _)| p.as_deref() == Some(&l.path)).and_then(|(_, u)| u.clone());
+    }
+    Ok(links)
+}
+
+/// A local checkout at exactly `sha` with nothing modified, untracked or ignored (ignored files
+/// such as `out/` or `node_modules/` would change what forge auto-detects).
+pub fn is_pristine_checkout(dir: &Path, sha: &str) -> bool {
+    let head = git(dir).args(["rev-parse", "HEAD"]).output().ok().filter(|o| o.status.success());
+    if head.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()) != Some(sha.to_string()) {
+        return false;
+    }
+    git(dir)
+        .args(["status", "--porcelain", "--ignored", "--untracked-files=all", "--ignore-submodules=dirty"])
+        .output()
+        .map(|o| o.status.success() && o.stdout.is_empty())
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Debug, Default)]

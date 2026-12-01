@@ -11,10 +11,23 @@ use crate::git::{Reachability, RemoteRefs, Repo};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use spm_core::PackageId;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub struct Store {
     pub root: PathBuf,
+    /// Local checkouts of GitHub commits (e.g. a migrating project's submodules), by commit.
+    local: Mutex<BTreeMap<String, LocalSource>>,
+}
+
+/// A local git checkout that holds a commit.
+#[derive(Clone, Debug)]
+pub struct LocalSource {
+    pub dir: PathBuf,
+    /// The checkout is at the commit, clean (nothing modified, untracked or ignored), and so are
+    /// all its submodules, recursively: it can serve as the package's view in place.
+    pub view_ok: bool,
 }
 
 /// A submodule of a package, as a package id mounted at a path.
@@ -42,7 +55,7 @@ impl Store {
             }
         };
         std::fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        Ok(Self { root, local: Mutex::new(BTreeMap::new()) })
     }
 
     pub fn repo(&self, org: &str, repo: &str) -> Result<Repo> {
@@ -81,6 +94,17 @@ impl Store {
         }
     }
 
+    /// Register a local checkout of a GitHub commit. Its objects supply the pristine tree and the
+    /// submodule list without network access; if `view_ok`, it is also used as the view in place.
+    pub fn add_local(&self, commit: &str, source: LocalSource) {
+        self.local.lock().unwrap().entry(commit.to_string()).or_insert(source);
+    }
+
+    fn local_for(&self, id: &PackageId) -> Option<LocalSource> {
+        let PackageId::Github { commit, .. } = id else { return None };
+        self.local.lock().unwrap().get(commit).cloned()
+    }
+
     pub fn pristine_dir(&self, id: &PackageId) -> PathBuf {
         self.root.join("pristine").join(id.dir())
     }
@@ -97,7 +121,10 @@ impl Store {
         let _ = std::fs::remove_dir_all(&tmp);
         let mut integrity = None;
         match id {
-            PackageId::Github { org, repo, commit } => self.repo(org, repo)?.extract(commit, &tmp)?,
+            PackageId::Github { org, repo, commit } => match self.local_for(id) {
+                Some(l) => crate::git::archive_in(&l.dir, commit, &tmp)?,
+                None => self.repo(org, repo)?.extract(commit, &tmp)?,
+            },
             PackageId::Npm { name, version } => {
                 let p = crate::npm::Packument::fetch(name)?;
                 let (url, integ) = p.dist(version)?;
@@ -120,7 +147,11 @@ impl Store {
             return Ok(serde_json::from_str::<Meta>(&s)?.mounts);
         }
         let mut meta = Meta::default();
-        for l in self.repo(org, repo)?.gitlinks(commit)? {
+        let links = match self.local_for(id) {
+            Some(l) => crate::git::gitlinks_in(&l.dir, commit)?,
+            None => self.repo(org, repo)?.gitlinks(commit)?,
+        };
+        for l in links {
             let Some(url) = &l.url else {
                 meta.skipped.push(format!("{} (no .gitmodules entry)", l.path));
                 continue;
@@ -139,6 +170,9 @@ impl Store {
 
     /// The package with all its submodules mounted, recursively (see module docs).
     pub fn view(&self, id: &PackageId) -> Result<PathBuf> {
+        if let Some(l) = self.local_for(id).filter(|l| l.view_ok) {
+            return Ok(l.dir);
+        }
         let dir = self.root.join("views").join(id.dir());
         if dir.join(".spm-view-complete").exists() {
             return Ok(dir);

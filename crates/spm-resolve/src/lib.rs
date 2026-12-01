@@ -83,20 +83,10 @@ impl<'a> Resolver<'a> {
 
     /// Resolve a manifest dependency to an exact package.
     pub fn resolve_spec(&mut self, key: &str, spec: &DepSpec) -> Result<PackageId> {
-        spec.validate(key)?;
-        if let Some(gh) = &spec.github {
-            let (org, repo) = spm_source::github::parse_url(gh, None)
-                .or_else(|_| gh.split_once('/').map(|(o, r)| (o.to_string(), r.to_string())).context("expected org/repo"))?;
-            let tag = spec.tag.as_deref().or(spec.release.as_deref());
-            if spec.release.is_some() {
-                self.log(format!("note: `release` resolves through its tag; the Release itself isn't checked in this draft"));
-            }
-            let (sha, _) = self.store.resolve_github_ref(&org, &repo, tag, spec.commit.as_deref())?;
-            anyhow::ensure!(sha.len() == 40, "commit must be a full 40-character SHA: {sha}");
-            let id = PackageId::github(&org, &repo, &sha);
-            self.store.check_reachable(&id)?;
-            Ok(id)
+        if spec.github.is_some() {
+            resolve_github_spec(self.store, key, spec)
         } else {
+            spec.validate(key)?;
             let name = spec.npm.as_deref().unwrap();
             let version = self.npm.select(name, spec.version.as_deref().unwrap_or("latest"))?;
             Ok(PackageId::npm(name, &version))
@@ -113,6 +103,30 @@ impl<'a> Resolver<'a> {
             PackageId::Github { commit, .. } => self.by_commit.entry(commit.clone()).or_insert(id).clone(),
             PackageId::Npm { .. } => id,
         }
+    }
+
+    fn check_all_reachable(&self, ids: &[PackageId]) -> BTreeMap<PackageId, Result<()>> {
+        let mut by_repo: BTreeMap<String, Vec<PackageId>> = BTreeMap::new();
+        for id in ids {
+            by_repo.entry(id.name()).or_default().push(id.clone());
+        }
+        if !by_repo.is_empty() {
+            self.log(format!("  checking {} commit(s) in {} repositories against the commit rule", ids.len(), by_repo.len()));
+        }
+        let store = self.store;
+        let groups: Vec<Vec<PackageId>> = by_repo.into_values().collect();
+        let mut out = BTreeMap::new();
+        for chunk in groups.chunks(8) {
+            let results: Vec<Vec<(PackageId, Result<()>)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|group| s.spawn(move || group.iter().map(|id| (id.clone(), store.check_reachable(id).map(|_| ()))).collect::<Vec<_>>()))
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("commit-rule thread panicked")).collect()
+            });
+            out.extend(results.into_iter().flatten());
+        }
+        out
     }
 
     fn cache_file(&self, id: &PackageId) -> PathBuf {
@@ -239,15 +253,33 @@ impl<'a> Resolver<'a> {
         for p in previous.map(|p| p.packages.as_slice()).unwrap_or_default() {
             self.claim(p.id.clone());
         }
+        // Direct dependencies that need resolving: GitHub refs in parallel (network-bound).
+        let todo: Vec<(&String, &DepSpec)> = manifest
+            .dependencies
+            .iter()
+            .filter(|(k, s)| previous.and_then(|p| p.direct.get(*k)).filter(|d| !update && d.requested == s.requested()).is_none())
+            .collect();
+        for (k, s) in &todo {
+            self.log(format!("resolving {k} ({})", s.requested()));
+        }
+        let store = self.store;
+        let mut resolved: BTreeMap<String, Result<PackageId>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = todo
+                .iter()
+                .filter(|(_, s)| s.github.is_some())
+                .map(|(k, s)| (k.to_string(), sc.spawn(move || resolve_github_spec(store, k, s))))
+                .collect();
+            hs.into_iter().map(|(k, h)| (k, h.join().expect("resolver thread panicked"))).collect()
+        });
         for (key, spec) in &manifest.dependencies {
             let requested = spec.requested();
             let reuse = previous.and_then(|p| p.direct.get(key)).filter(|d| !update && d.requested == requested);
             let id = match reuse {
                 Some(d) => d.package.clone(),
-                None => {
-                    self.log(format!("resolving {key} ({requested})"));
-                    self.resolve_spec(key, spec)?
-                }
+                None => match resolved.remove(key) {
+                    Some(r) => r?,
+                    None => self.resolve_spec(key, spec)?,
+                },
             };
             let claimed = self.claim(id.clone());
             if claimed != id {
@@ -309,6 +341,15 @@ impl<'a> Resolver<'a> {
         }
         self.save_caches()?;
 
+        // The commit rule (DESIGN.md 3.2), checked in parallel: one thread per repository, since
+        // commits of the same repository share its history fetch.
+        let to_check: Vec<PackageId> = acc
+            .keys()
+            .filter(|id| id.is_github() && previous.and_then(|p| p.get(id)).is_none())
+            .cloned()
+            .collect();
+        let reach = self.check_all_reachable(&to_check);
+
         // Assemble packages.
         for (id, a) in acc {
             let deps: Vec<PackageId> = a.deps.into_iter().collect();
@@ -324,8 +365,7 @@ impl<'a> Resolver<'a> {
             // forking it.
             let mut unreleased = previous.and_then(|p| p.get(&id)).and_then(|p| p.unreleased.clone());
             if unreleased.is_none()
-                && id.is_github()
-                && let Err(e) = self.store.check_reachable(&id)
+                && let Some(Err(e)) = reach.get(&id).map(|r| r.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")))
             {
                 if self.direct.contains(&id) {
                     return Err(e);
@@ -364,6 +404,19 @@ struct CacheFile {
     spm: u32,
     forge_resolver: String,
     files: BTreeMap<String, FileRes>,
+}
+
+/// Resolve a GitHub dependency's ref to a commit. The commit rule is checked separately, for
+/// every package at once (see `Resolver::lock`).
+fn resolve_github_spec(store: &Store, key: &str, spec: &DepSpec) -> Result<PackageId> {
+    spec.validate(key)?;
+    let gh = spec.github.as_deref().context("not a GitHub dependency")?;
+    let (org, repo) = spm_source::github::parse_url(gh, None)
+        .or_else(|_| gh.split_once('/').map(|(o, r)| (o.to_string(), r.to_string())).context("expected org/repo"))?;
+    let tag = spec.tag.as_deref().or(spec.release.as_deref());
+    let (sha, _) = store.resolve_github_ref(&org, &repo, tag, spec.commit.as_deref())?;
+    anyhow::ensure!(sha.len() == 40, "commit must be a full 40-character SHA: {sha}");
+    Ok(PackageId::github(&org, &repo, &sha))
 }
 
 /// Every `.sol` file under `dir`, relative and `/`-separated, sorted.
