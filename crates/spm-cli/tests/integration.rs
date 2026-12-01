@@ -71,6 +71,47 @@ fn add_github_at_tag_commit_and_default_branch_tip() {
     assert!(p.dir.join(Repo::lib_dir("acme", "simple", &c2)).join("src/T.sol").is_file());
 }
 
+/// A new project needs no init step: `add` lists spm's generated paths in .gitignore and turns
+/// off remapping auto-detection, so the project passes `spm check` straight away. Running it again
+/// changes nothing.
+#[test]
+fn add_sets_up_a_new_project() {
+    let w = World::new();
+    let r = w.repo("acme", "simple");
+    r.write("src/S.sol", &sol("contract S {}"));
+    r.commit("one");
+    let p = w.project("p");
+    p.write("foundry.toml", "[profile.default]\nsrc = \"src\"\n");
+    p.write(".gitignore", "out/\ncache/");
+    let out = p.spm(&["add", "acme/simple"]).ok();
+    assert!(out.contains("added to .gitignore: lib/github/, lib/npm/, lib/.spm-state.json"), "{out}");
+    assert!(out.contains("foundry.toml: set `auto_detect_remappings = false`"), "{out}");
+    assert_eq!(p.read(".gitignore"), "out/\ncache/\n\n# spm: generated from spm.lock by `spm install`\nlib/github/\nlib/npm/\nlib/.spm-state.json\n");
+    assert!(p.read("foundry.toml").contains("auto_detect_remappings = false"));
+    assert!(p.spm(&["check"]).ok().contains("ok"));
+    let (gi, ft) = (p.read(".gitignore"), p.read("foundry.toml"));
+    let out = p.spm(&["install"]).ok();
+    assert!(!out.contains(".gitignore") && !out.contains("foundry.toml"), "{out}");
+    assert_eq!((gi, ft), (p.read(".gitignore"), p.read("foundry.toml")));
+}
+
+/// A project still on submodules or remappings gets its .gitignore entries, but foundry.toml is
+/// left alone (turning auto-detection off would break those imports), with a pointer to migrate.
+#[test]
+fn add_leaves_foundry_toml_alone_while_remappings_are_in_use() {
+    let w = World::new();
+    let r = w.repo("acme", "simple");
+    r.write("src/S.sol", &sol("contract S {}"));
+    r.commit("one");
+    let p = w.project("p");
+    p.write("foundry.toml", "[profile.default]\nremappings = [\"x/=lib/x/\"]\n");
+    let out = p.spm(&["add", "acme/simple"]).ok();
+    assert!(out.contains("note: the project still uses remappings in foundry.toml [profile.default]"), "{out}");
+    assert!(out.contains("spm migrate"), "{out}");
+    assert_eq!(p.read("foundry.toml"), "[profile.default]\nremappings = [\"x/=lib/x/\"]\n");
+    assert!(p.read(".gitignore").contains("lib/github/\n"));
+}
+
 #[test]
 fn add_npm_with_range_locks_highest_match_and_integrity() {
     let w = World::new();

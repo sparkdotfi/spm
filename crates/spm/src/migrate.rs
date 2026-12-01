@@ -140,7 +140,7 @@ fn finish(store: &Store, root: &Path, mounts: &[Mount]) -> Result<Finish> {
         git(root, &["rm", "-q", "-f", "--", ".gitmodules"])?;
     }
     // foundry.toml and remappings.txt.
-    f.foundry_toml = edit_foundry_toml(root)?;
+    f.foundry_toml = project::edit_foundry_toml(root, true)?;
     let rt = root.join("remappings.txt");
     if rt.is_file() {
         if git(root, &["rm", "-q", "-f", "--", "remappings.txt"]).is_err() {
@@ -148,66 +148,9 @@ fn finish(store: &Store, root: &Path, mounts: &[Mount]) -> Result<Finish> {
         }
         f.removed_remappings_txt = true;
     }
-    // .gitignore: spm's generated folders (not all of lib/: projects may commit files there).
-    let gi = root.join(".gitignore");
-    let existing = std::fs::read_to_string(&gi).unwrap_or_default();
-    let have: Vec<&str> = existing.lines().map(str::trim).collect();
-    let missing: Vec<&str> = ["lib/github/", "lib/npm/", "lib/.spm-state.json"].into_iter().filter(|l| !have.contains(l)).collect();
-    if !missing.is_empty() {
-        let mut s = existing.clone();
-        if !s.is_empty() && !s.ends_with('\n') {
-            s.push('\n');
-        }
-        s.push_str("\n# spm: generated from spm.lock by `spm install`\n");
-        for l in &missing {
-            s.push_str(l);
-            s.push('\n');
-        }
-        std::fs::write(&gi, s)?;
-        f.gitignore = missing.iter().map(|s| s.to_string()).collect();
-    }
+    f.gitignore = project::ensure_gitignore(root)?;
     f.check = crate::check(store, root, false)?;
     Ok(f)
-}
-
-/// Remove `remappings` and `include_paths` from every profile and set
-/// `auto_detect_remappings = false`, keeping the rest of the file (comments, order) as it is.
-fn edit_foundry_toml(root: &Path) -> Result<Vec<String>> {
-    let path = root.join("foundry.toml");
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
-    let mut changes = Vec::new();
-    if let Some(profiles) = doc.get_mut("profile").and_then(|p| p.as_table_like_mut()) {
-        for (name, prof) in profiles.iter_mut() {
-            let Some(t) = prof.as_table_like_mut() else { continue };
-            for key in ["remappings", "include_paths"] {
-                if t.remove(key).is_some() {
-                    changes.push(format!("removed `{key}` from [profile.{}]", name.get()));
-                }
-            }
-        }
-    }
-    let profiles = doc.entry("profile").or_insert_with(|| {
-        let mut t = toml_edit::Table::new();
-        t.set_implicit(true);
-        toml_edit::Item::Table(t)
-    });
-    let default = profiles
-        .as_table_like_mut()
-        .context("foundry.toml: `profile` is not a table")?
-        .entry("default")
-        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-    let table = default.as_table_like_mut().context("foundry.toml: `profile.default` is not a table")?;
-    if table.get("auto_detect_remappings").and_then(|v| v.as_bool()) != Some(false) {
-        let mut v = toml_edit::Value::from(false);
-        v.decor_mut().set_suffix("  # spm: imports are relative; no remappings");
-        table.insert("auto_detect_remappings", toml_edit::Item::Value(v));
-        changes.push("set `auto_detect_remappings = false` in [profile.default]".into());
-    }
-    if !changes.is_empty() {
-        std::fs::write(&path, doc.to_string())?;
-    }
-    Ok(changes)
 }
 
 /// Run git in `dir`; stdout on success.

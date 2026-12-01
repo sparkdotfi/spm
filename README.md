@@ -200,12 +200,16 @@ import { Test } from "../lib/github/foundry-rs/forge-std/<sha12>/src/Test.sol";
 import { ERC20 } from "../lib/github/openzeppelin/openzeppelin-contracts/dbb6104ce834/contracts/token/ERC20/ERC20.sol";
 ```
 
-Set `auto_detect_remappings = false` in `foundry.toml`, add `lib/github/`, `lib/npm/` and
-`lib/.spm-state.json` to `.gitignore`, commit `spm.toml` and `spm.lock`, then run `spm check` and
+There is no `init` step: `add`, `remove`, `update` and `install` also set the project up. They
+add `lib/github/`, `lib/npm/` and `lib/.spm-state.json` to `.gitignore`, and set
+`auto_detect_remappings = false` in `foundry.toml`. Only the settings are changed, never your code,
+and running them again changes nothing. Commit `spm.toml` and `spm.lock`, then run `spm check` and
 `forge build`. On another machine or in CI, `spm install` recreates `lib/` exactly from `spm.lock`.
 
-In an existing project that uses git submodules, commit your work and run `spm migrate`: it does
-all of the above for you (see [Migrating an existing project](#migrating-an-existing-project)).
+While the project still uses git submodules or remappings, `foundry.toml` is left alone, because
+turning auto-detection off would break those imports, and spm prints a note. That includes a
+project where `forge init` added `forge-std` as a submodule. Commit your work and run `spm migrate`:
+it moves everything over for you (see [Migrating an existing project](#migrating-an-existing-project)).
 
 ### Build from source
 

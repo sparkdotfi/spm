@@ -145,7 +145,8 @@ fn run() -> Result<()> {
             print_duplicates(&outcome.lock);
         }
         Cmd::Install => {
-            let (lock, r) = spm::install(&store, &root)?;
+            let (lock, r, setup) = spm::install(&store, &root)?;
+            print_setup(&setup);
             println!("installed {} package(s), removed {}, {} up to date", r.installed.len(), r.removed.len(), lock.packages.len() - r.installed.len());
         }
         Cmd::Tree { duplicates } => {
@@ -240,11 +241,27 @@ fn run() -> Result<()> {
 }
 
 fn print_retarget(o: &LockOutcome) {
+    print_setup(&o.setup);
     if o.retarget.rewritten > 0 {
         println!("updated {} import(s) in {} file(s) to the new versions", o.retarget.rewritten, o.retarget.files);
     }
     for b in &o.retarget.broken {
         println!("warning: {b}");
+    }
+}
+
+fn print_setup(s: &spm::project::Setup) {
+    if !s.gitignore.is_empty() {
+        println!("added to .gitignore: {}", s.gitignore.join(", "));
+    }
+    for c in &s.foundry_toml {
+        println!("foundry.toml: {c}");
+    }
+    if !s.still_uses.is_empty() {
+        println!(
+            "note: the project still uses {}; left foundry.toml as it is. Run `spm migrate` to move everything to spm",
+            s.still_uses.join(", ")
+        );
     }
 }
 

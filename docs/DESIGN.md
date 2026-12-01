@@ -226,6 +226,7 @@ The hash is always computed over the **extracted tree**, never over the archive 
 | `spm remove <name>` | drop a direct dependency, then prune whatever is no longer needed |
 | `spm update [name]` | re-resolve direct dependencies to their requested refs (or the new default-branch tip), and **point the project's imports at the new versions**: same path, new folder, same import style. Files that no longer exist in the new version are reported and left alone. `remove` reports imports into the removed package. |
 | `spm install` | rebuild `lib/` from the lockfile; never resolves |
+| (setup) | there is no `spm init`: `add`, `remove`, `update` and `install` add spm's generated paths to `.gitignore` and, once the project uses no submodules or remappings, set `auto_detect_remappings = false` in `foundry.toml`. Idempotent; settings only, never code; otherwise a note points to `migrate` |
 | `spm tree` | print the dependency graph |
 | `spm why <package-id>` | show the dependency chain that requires a package |
 | `spm gc [--keep <project>...]` | remove from the store everything not used by this project's `spm.lock` or the `--keep` projects' (pristine and built trees, views, caches, and git caches of unused repositories) |

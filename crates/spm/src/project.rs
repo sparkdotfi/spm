@@ -109,3 +109,112 @@ pub fn retarget(root: &Path, changes: &[(PackageId, Option<PackageId>)]) -> Resu
     }
     Ok(out)
 }
+
+/// What spm needs from the project's settings, done by [`setup`].
+#[derive(Debug, Default)]
+pub struct Setup {
+    /// Lines added to `.gitignore`.
+    pub gitignore: Vec<String>,
+    /// Changes made to `foundry.toml`.
+    pub foundry_toml: Vec<String>,
+    /// What the project still uses that spm replaces (git submodules, remappings). While any is
+    /// left, `foundry.toml` is not touched: turning off remapping auto-detection would break the
+    /// imports that still rely on it.
+    pub still_uses: Vec<String>,
+}
+
+/// spm's generated paths, which `.gitignore` must list (not all of `lib/`: projects may commit files there).
+pub const GITIGNORED: [&str; 3] = ["lib/github/", "lib/npm/", "lib/.spm-state.json"];
+
+/// Make the project's settings fit spm, without touching its code: list spm's generated paths in
+/// `.gitignore`, and, once nothing relies on remappings any more, set
+/// `auto_detect_remappings = false` in `foundry.toml`. Idempotent; `add`, `remove`, `update` and
+/// `install` run it, so a new project needs no separate setup step.
+pub fn setup(root: &Path) -> Result<Setup> {
+    let mut s = Setup { gitignore: ensure_gitignore(root)?, ..Default::default() };
+    if std::fs::read_to_string(root.join(".gitmodules")).is_ok_and(|t| !t.trim().is_empty()) {
+        s.still_uses.push("git submodules (.gitmodules)".into());
+    }
+    if root.join("remappings.txt").is_file() {
+        s.still_uses.push("remappings.txt".into());
+    }
+    let ft = root.join("foundry.toml");
+    let cfg: toml::Table = std::fs::read_to_string(&ft).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
+    if let Some(profiles) = cfg.get("profile").and_then(|p| p.as_table()) {
+        for (name, p) in profiles {
+            if p.get("remappings").and_then(|r| r.as_array()).is_some_and(|r| !r.is_empty()) {
+                s.still_uses.push(format!("remappings in foundry.toml [profile.{name}]"));
+            }
+        }
+    }
+    if s.still_uses.is_empty() && ft.is_file() {
+        s.foundry_toml = edit_foundry_toml(root, false)?;
+    }
+    Ok(s)
+}
+
+/// Add spm's generated paths to `.gitignore` (creating it if needed). Returns the lines added.
+pub fn ensure_gitignore(root: &Path) -> Result<Vec<String>> {
+    let gi = root.join(".gitignore");
+    let existing = std::fs::read_to_string(&gi).unwrap_or_default();
+    let have: Vec<&str> = existing.lines().map(str::trim).collect();
+    let missing: Vec<String> = GITIGNORED.into_iter().filter(|l| !have.contains(l)).map(String::from).collect();
+    if !missing.is_empty() {
+        let mut s = existing.clone();
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        s.push_str("# spm: generated from spm.lock by `spm install`\n");
+        for l in &missing {
+            s.push_str(l);
+            s.push('\n');
+        }
+        std::fs::write(&gi, s)?;
+    }
+    Ok(missing)
+}
+
+/// Set `auto_detect_remappings = false` in `foundry.toml`'s default profile, and with
+/// `strip_remappings` also remove `remappings` and `include_paths` from every profile, keeping the
+/// rest of the file (comments, order) as it is. Returns the changes made.
+pub fn edit_foundry_toml(root: &Path, strip_remappings: bool) -> Result<Vec<String>> {
+    use anyhow::Context;
+    let path = root.join("foundry.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
+    let mut changes = Vec::new();
+    if strip_remappings && let Some(profiles) = doc.get_mut("profile").and_then(|p| p.as_table_like_mut()) {
+        for (name, prof) in profiles.iter_mut() {
+            let Some(t) = prof.as_table_like_mut() else { continue };
+            for key in ["remappings", "include_paths"] {
+                if t.remove(key).is_some() {
+                    changes.push(format!("removed `{key}` from [profile.{}]", name.get()));
+                }
+            }
+        }
+    }
+    let profiles = doc.entry("profile").or_insert_with(|| {
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        toml_edit::Item::Table(t)
+    });
+    let default = profiles
+        .as_table_like_mut()
+        .context("foundry.toml: `profile` is not a table")?
+        .entry("default")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let table = default.as_table_like_mut().context("foundry.toml: `profile.default` is not a table")?;
+    if table.get("auto_detect_remappings").and_then(|v| v.as_bool()) != Some(false) {
+        let mut v = toml_edit::Value::from(false);
+        v.decor_mut().set_suffix("  # spm: imports are relative; no remappings");
+        table.insert("auto_detect_remappings", toml_edit::Item::Value(v));
+        changes.push("set `auto_detect_remappings = false` in [profile.default]".into());
+    }
+    if !changes.is_empty() {
+        std::fs::write(&path, doc.to_string())?;
+    }
+    Ok(changes)
+}

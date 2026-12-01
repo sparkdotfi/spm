@@ -6,6 +6,8 @@
 //! - [`add`], [`remove`], [`update`]: change `spm.toml`, re-lock, install, and point the project's
 //!   imports at changed versions;
 //! - [`install`]: make `lib/` match `spm.lock` (never resolves);
+//! - all four also run [`project::setup`]: `.gitignore` and `foundry.toml` made to fit spm, so a
+//!   new project needs no `init` step;
 //! - [`check`]: the project rules and `lib/` against the lockfile;
 //! - [`migrate`]: convert a git-submodule + remappings project;
 //! - [`gc`]: remove from the store what no given project uses.
@@ -32,6 +34,8 @@ pub struct LockOutcome {
     pub install: InstallReport,
     /// How the project's imports were moved to changed direct dependencies.
     pub retarget: project::Retarget,
+    /// What [`project::setup`] changed (`add`, `remove` and `update` only).
+    pub setup: project::Setup,
 }
 
 /// Re-lock `manifest` (reusing everything already in `spm.lock`; with `update`, re-resolving the
@@ -58,7 +62,7 @@ pub fn lock(store: &Store, root: &Path, manifest: &Manifest, update: bool) -> Re
             retarget = project::retarget(root, &changes)?;
         }
     }
-    Ok(LockOutcome { lock, install, retarget })
+    Ok(LockOutcome { lock, install, retarget, setup: project::Setup::default() })
 }
 
 /// Add a direct dependency under `key`.
@@ -69,8 +73,9 @@ pub fn add(store: &Store, root: &Path, key: &str, spec: DepSpec) -> Result<LockO
     }
     spec.validate(key)?;
     manifest.dependencies.insert(key.to_string(), spec);
-    let outcome = lock(store, root, &manifest, false)?;
+    let mut outcome = lock(store, root, &manifest, false)?;
     manifest.save(root)?;
+    outcome.setup = project::setup(root)?;
     Ok(outcome)
 }
 
@@ -80,20 +85,24 @@ pub fn remove(store: &Store, root: &Path, key: &str) -> Result<LockOutcome> {
     if manifest.dependencies.remove(key).is_none() {
         bail!("`{key}` is not a dependency");
     }
-    let outcome = lock(store, root, &manifest, false)?;
+    let mut outcome = lock(store, root, &manifest, false)?;
     manifest.save(root)?;
+    outcome.setup = project::setup(root)?;
     Ok(outcome)
 }
 
 /// Re-resolve every direct dependency from its request.
 pub fn update(store: &Store, root: &Path) -> Result<LockOutcome> {
     let manifest = Manifest::load(root)?;
-    lock(store, root, &manifest, true)
+    let mut outcome = lock(store, root, &manifest, true)?;
+    outcome.setup = project::setup(root)?;
+    Ok(outcome)
 }
 
-/// Make `lib/` match `spm.lock`.
-pub fn install(store: &Store, root: &Path) -> Result<(Lockfile, InstallReport)> {
+/// Make `lib/` match `spm.lock`, and the project's settings fit spm ([`project::setup`]).
+pub fn install(store: &Store, root: &Path) -> Result<(Lockfile, InstallReport, project::Setup)> {
     let lock = Lockfile::load(root)?.context("no spm.lock; run `spm add` or `spm migrate` first")?;
     let report = spm_install::install(store, root, &lock)?;
-    Ok((lock, report))
+    let setup = project::setup(root)?;
+    Ok((lock, report, setup))
 }
