@@ -113,6 +113,10 @@ For each package, `spm` builds a **resolution table**: import prefix → (target
 - npm/yarn **workspaces**: the `workspaces` field maps a workspace package name (e.g. `@layerzerolabs/lz-evm-protocol-v2`) to a folder in the same repo, so the import resolves to the package itself (findings F3)
 - context-specific remappings (`context:prefix=target`), so the table is keyed by (context, prefix)
 
+- **Phantom npm dependencies:** an import of an npm package that isn't declared, but that npm's shared `node_modules` would provide through a declared dependency's own dependencies, is resolved the same way, breadth-first. It is recorded as `phantom` in the lockfile and warned about (findings F12).
+
+"Emulating forge" means `spm`'s own embedded, pinned copy of forge's resolution logic, never whichever forge is installed. Forge's semantics change between releases: the same project resolves differently under forge v1.5.1, v1.7.1 and current master (findings F9). The table frozen in the lockfile is what makes the result independent of forge versions.
+
 Each resolved target becomes a package ID:
 
 | Remapping target lands in… | Becomes |
