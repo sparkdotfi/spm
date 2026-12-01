@@ -13,3 +13,14 @@ python3 -I reach.py     <scratch-dir> g.json.pkgs.json # is each pinned commit o
 ```
 
 These are approximations for research, not `spm` code. `fullpkg.py` and `overrides.py` reimplement solc's remapping rules (longest context, then longest prefix) in Python.
+
+## Compile experiments
+
+```sh
+python3 -I materialize.py <repo> <out> actual|own <probe> [graph.json]   # build the spm layout, rewrite imports
+python3 -I compile.py   <solc> <out> [evm] [runs]                        # solc standard JSON, no remappings
+python3 -I bytecode_diff.py <outA> <outB> [prefix]                       # deployed bytecode, metadata stripped
+python3 -I source_diff.py   <outA> <outB> <file:Contract>                # which dependency sources differ
+```
+
+`probe-forge/` links forge's own `foundry-config`, so it reproduces forge's resolution exactly. It needs Rust ≥ 1.100. To match another forge release, change the `rev`, copy that release's `[patch]` section, and use its `Cargo.lock` and `foundry-compilers` version.

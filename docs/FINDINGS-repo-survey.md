@@ -11,7 +11,7 @@ What the design (`DESIGN.md`) runs into when applied to two real projects.
   - `Remapping::find_many` auto-detection
 - **Validation.** The probe resolves **every import in both projects with zero failures.** So the resolved graph below is the graph forge builds.
 - **Scripts.** The Python scripts in `research/repo-survey/` analyse the graph.
-- **Not verified.** No compilation was done here. Bytecode equivalence is still untested.
+- **Compilation (added later, see "Compile results" below).** Real `solc` builds of the `spm` layout. A second probe, `probe-forge`, links forge's own `foundry-config` for exact resolution, at three forge versions: each project's CI pin and current master.
 
 ## Headline numbers
 
@@ -30,6 +30,8 @@ What the design (`DESIGN.md`) runs into when applied to two real projects.
 ## Findings
 
 ### F1. Today, the top-level project's versions win, implicitly
+
+> **Caveat (from the compile results below):** these counts come from the first, approximate probe, which flattens nested libraries' remappings the way older forge releases do. Current forge (master `f77a94f`) scopes them, and the counts drop to **14** (`diamond-pau`) and **1** (`spark-spells`). The effect is real, but its size depends on the forge version.
 
 A remapping without a context, such as `forge-std/=lib/forge-std/src/`, applies to every file in the build, dependencies included. That's true whether it's written in `foundry.toml` or auto-detected from the top-level `lib/`. The result is that forge already hoists dependencies npm-style: one version per import prefix, chosen by the top-level project. About a third of the imports between packages inside dependencies are silently redirected this way. Examples:
 
@@ -109,3 +111,68 @@ No commit belonged only to a fork. Under the strict rule, `spark-spells` would h
 - Relative imports into a package's own `lib/` (`metamorpho`'s `../../lib/morpho-blue/...`, `spark-alm-controller`'s `../lib/openzeppelin-contracts/...`) are common. `DESIGN.md` §7 step 2 already handles them.
 - The same commit reached through several nested paths is common: OZ `dbb6104` sits under two submodule paths in each repo. Deduplicating by commit works.
 - `spark-spells` keeps its tests in `src/` (`src/test-harness/`, `src/proposals/**/*.t.sol`). That's fine: user code isn't touched.
+
+## Compile results
+
+### Setup
+
+`research/repo-survey/materialize.py` builds the `spm` layout and rewrites every reachable import to a relative path. `compile.py` compiles the result with the project's solc (0.8.34 for `diamond-pau`, 0.8.25 for `spark-spells`) through standard JSON, with **no remappings and no include paths**. `bytecode_diff.py` compares deployed bytecode with the CBOR metadata stripped. `source_diff.py` shows which sources differ between two builds of a contract.
+
+Validation: built with the resolution of the forge version each project's CI pins, both compile with **0 errors**. Every metadata `remappings` array is `[]`, and the resolved graph matches forge's own graph edge for edge. So the pipeline reproduces the real builds. Moving to the `spm` layout alone changes nothing that matters.
+
+### Results
+
+| Build | diamond-pau (CI: forge v1.7.1) | spark-spells (CI: forge v1.5.1) |
+|---|---|---|
+| CI forge's resolution | 22 packages, **0 errors** | 26 packages, **0 errors** |
+| **Current forge** (master `f77a94f`) | 28 packages, **1 error** | 31 packages, **2 errors** |
+| **Option A** (each package uses its own pins) | 30 packages, **1 error** (same as current forge) | 34 packages, **2 errors** (same as current forge) |
+| Option A after aligning pins (see below) | 26 packages, **0 errors** | 32 packages, **0 errors** |
+| Bytecode vs the CI build (deployable contracts) | 42 of 43 identical | 13 of 17 identical |
+
+### F9. Current forge already breaks both projects, with exactly option A's errors
+
+The errors under option A are the same ones current forge produces:
+
+- **`diamond-pau`:** `ForkTestBase.t.sol:205`, `getChain("mainnet").createSelectFork(...)`.
+- **`spark-spells`:** the same `StdChains.Chain` error in `SpellRunner.sol:133`, plus a `PoolKey` mismatch inside `spark-alm-controller`'s `UniswapV4Lib.sol:218`.
+
+Both projects build only because their CI pins a forge release that flattens nested remappings. Forge is already moving towards option A's semantics. In other words: **today's builds depend on the forge version**. That's further evidence that resolution must be frozen in the lockfile (`DESIGN.md` §6).
+
+### F10. What option A needs to compile
+
+**`diamond-pau`**
+- The struct conflict is between **two libraries**, not between the project and a library. `ForkTestBase` inherits `DssTest`, so `getChain()` returns a `Chain` from `dss-test`'s forge-std (`978ac6f`). `xchain-helpers` takes one from its own forge-std (`e4aef94`).
+- Aligning the project's own forge-std pin therefore can't fix it. On their default branches, `dss-test` and `xchain-helpers` have shared a forge-std pin only once: `74cfb77`, in 2023.
+- Simulating `dss-test` bumping to `e4aef94` exposed the next layer:
+  - `DssInstance`: `dss-allocator` pins a different `dss-test` than the project does.
+  - A missing `console.log` overload, because `e4aef94` is older than what the project uses.
+- With forge-std and `dss-test` each at a single commit across the tree, the build has **0 errors**. Three OZ commits, two OZ-upgradeable and two erc20-helpers still coexist without trouble, because no types cross between them.
+
+**`spark-spells`**
+Two pin changes give **0 errors**:
+1. A project-side alignment: pin the project's forge-std to `xchain-helpers`' pin (`6b72d0f`).
+2. One upstream bump: `spark-alm-controller` pins `v4-core` at `e50237c`, while its own `v4-periphery` dependency pins `59d3ecf`. `spark-alm-controller` only compiles today because its *own* top-level remapping moves `v4-periphery` onto its `v4-core`. The hoisting in F1 also happens inside dependencies that are themselves top-level projects in their own repos.
+
+**What this says about option A:** every conflict involved test helpers (forge-std, `dss-test`, `xchain-helpers`) or one library pair (`v4-core`/`v4-periphery`). All of them are resolved by pin changes in repos that Sky, Spark or the project itself control.
+
+### F11. Bytecode changes are version changes
+
+**`diamond-pau`:** only `LayerZeroFacet` differs (5,786 → 5,838 bytes). Under option A, LayerZero's `OptionsBuilder` builds with the dependencies LayerZero itself *declares* in `package.json`: OZ `^4.8.1` → 4.9.6 and solidity-bytes-utils 0.8.4. Today, `diamond-pau`'s remappings inject OZ 5.0.2 and solidity-bytes-utils 0.8.3.
+
+**`spark-spells`:** the deployable spell `SparkEthereum_20261119` (21,663 → 21,936 bytes) and its three test contracts differ. `source_diff.py` attributes this to:
+- the `v4-core` alignment in F10;
+- LayerZero libraries now coming from the npm releases devtools declares (`@layerzerolabs/lz-evm-*-v2` 3.0.168, OZ 5.7.0 `SafeCast`, solidity-bytes-utils 0.8.4) instead of `spark-spells`' injected git checkouts;
+- `spark-alm-controller` reading **its own** `spark-address-registry` pin (`89b15d2`) instead of `spark-spells`' (`1772efe`).
+
+The registry versions differ only by added constants. But that last point is the core issue from F1: today, `spark-spells` compiles `spark-alm-controller` against address constants `spark-alm-controller` never pinned.
+
+**Conclusion:** migrating a project to `spm` must be reviewed like a dependency upgrade. `DESIGN.md` §13 criterion 2 already says this.
+
+### F12. npm "phantom" dependencies
+
+LayerZero devtools' `OptionsBuilder.sol` imports `solidity-bytes-utils` without declaring it. npm resolves it only because `@layerzerolabs/lz-evm-messagelib-v2` depends on it and npm lifts it into the shared `node_modules`. The prototype resolves it by searching declared dependencies' own dependencies, breadth-first like npm, and records it as `PHANTOM`. See `DESIGN.md` §6.
+
+### Reproducing
+
+All of this runs from the scripts in `research/repo-survey/` (see its README), plus `probe-forge`. `probe-forge` needs Rust ≥ 1.100. For a given forge release, swap its `rev` and `[patch]` section and use that release's `Cargo.lock`.
