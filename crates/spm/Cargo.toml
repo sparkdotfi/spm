@@ -1,0 +1,22 @@
+[package]
+name = "spm"
+description = "A Solidity package manager without remappings or git submodules."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "spm"
+path = "src/main.rs"
+
+[dependencies]
+spm-core.workspace = true
+spm-rewrite.workspace = true
+spm-source.workspace = true
+spm-resolve.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+walkdir.workspace = true

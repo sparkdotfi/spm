@@ -1,0 +1,237 @@
+//! The local store (`$SPM_HOME`, default `~/.spm`):
+//!
+//! - `git/`: bare repositories (see [`crate::git`]);
+//! - `pristine/<package dir>/`: unmodified upstream trees, verified by tree hash;
+//! - `meta/<package dir>.json`: cached facts about a package (its submodule mounts);
+//! - `views/<package dir>/`: a package as its own authors build it: the pristine tree with every
+//!   submodule mounted at its pinned commit, recursively. Used only to run forge's resolution on
+//!   the package; files are hard links into `pristine/`, never modified.
+
+use crate::git::{Reachability, RemoteRefs, Repo};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use spm_core::PackageId;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub struct Store {
+    pub root: PathBuf,
+}
+
+/// A submodule of a package, as a package id mounted at a path.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Mount {
+    pub path: String,
+    pub id: PackageId,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Meta {
+    mounts: Vec<Mount>,
+    /// Submodules that could not be mounted (non-GitHub URL, missing .gitmodules entry).
+    skipped: Vec<String>,
+}
+
+impl Store {
+    pub fn open() -> Result<Self> {
+        let root = match std::env::var_os("SPM_HOME") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let home = crate::user_home();
+                anyhow::ensure!(!home.is_empty(), "HOME not set");
+                PathBuf::from(home).join(".spm")
+            }
+        };
+        std::fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    pub fn repo(&self, org: &str, repo: &str) -> Result<Repo> {
+        Repo::open(&self.root.join("git"), org, repo)
+    }
+
+    /// Resolve a GitHub ref to a commit. `tag`/`release` -> tag commit, `commit` -> itself,
+    /// none -> tip of the default branch.
+    pub fn resolve_github_ref(&self, org: &str, repo: &str, tag: Option<&str>, commit: Option<&str>) -> Result<(String, RemoteRefs)> {
+        let r = self.repo(org, repo)?;
+        let refs = r.remote_refs()?;
+        let sha = if let Some(t) = tag {
+            refs.tags.get(t).cloned().with_context(|| format!("{org}/{repo} has no tag `{t}`"))?
+        } else if let Some(c) = commit {
+            c.to_lowercase()
+        } else {
+            refs.head.clone()
+        };
+        Ok((sha, refs))
+    }
+
+    /// Enforce DESIGN.md 3.2: the commit must be reachable from a tag or the default branch.
+    pub fn check_reachable(&self, id: &PackageId) -> Result<Reachability> {
+        let PackageId::Github { org, repo, commit } = id else { return Ok(Reachability::Tag("npm".into())) };
+        let r = self.repo(org, repo)?;
+        let refs = r.remote_refs()?;
+        let reach = r.reachability(commit, &refs)?;
+        match &reach {
+            Reachability::DefaultBranch(_) | Reachability::Tag(_) => Ok(reach),
+            Reachability::OtherBranch(b) => {
+                bail!("{id}: commit is only on branch `{b}`, not on the default branch or a tag; pin a released commit")
+            }
+            Reachability::Unreachable => {
+                bail!("{id}: commit is not on any branch or tag of {org}/{repo} (fork network or deleted branch)")
+            }
+        }
+    }
+
+    pub fn pristine_dir(&self, id: &PackageId) -> PathBuf {
+        self.root.join("pristine").join(id.dir())
+    }
+
+    /// The pristine tree, fetching it if needed. Returns (path, npm integrity if npm).
+    pub fn pristine(&self, id: &PackageId) -> Result<(PathBuf, Option<String>)> {
+        let dir = self.pristine_dir(id);
+        let integrity_file = self.root.join("meta").join(format!("{}.integrity", id.dir()));
+        if dir.exists() {
+            let integrity = std::fs::read_to_string(&integrity_file).ok();
+            return Ok((dir, integrity));
+        }
+        let tmp = tmp_sibling(&dir);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut integrity = None;
+        match id {
+            PackageId::Github { org, repo, commit } => self.repo(org, repo)?.extract(commit, &tmp)?,
+            PackageId::Npm { name, version } => {
+                let p = crate::npm::Packument::fetch(name)?;
+                let (url, integ) = p.dist(version)?;
+                crate::npm::fetch_tarball(&url, &integ, &tmp)?;
+                std::fs::create_dir_all(integrity_file.parent().unwrap())?;
+                std::fs::write(&integrity_file, &integ)?;
+                integrity = Some(integ);
+            }
+        }
+        std::fs::create_dir_all(dir.parent().unwrap())?;
+        std::fs::rename(&tmp, &dir)?;
+        Ok((dir, integrity))
+    }
+
+    /// Submodules of a GitHub package as package ids (canonical names), cached.
+    pub fn mounts(&self, id: &PackageId) -> Result<Vec<Mount>> {
+        let PackageId::Github { org, repo, commit } = id else { return Ok(vec![]) };
+        let meta_file = self.root.join("meta").join(format!("{}.json", id.dir()));
+        if let Ok(s) = std::fs::read_to_string(&meta_file) {
+            return Ok(serde_json::from_str::<Meta>(&s)?.mounts);
+        }
+        let mut meta = Meta::default();
+        for l in self.repo(org, repo)?.gitlinks(commit)? {
+            let Some(url) = &l.url else {
+                meta.skipped.push(format!("{} (no .gitmodules entry)", l.path));
+                continue;
+            };
+            match crate::github::parse_url(url, Some((org, repo))) {
+                Ok((o, r)) => {
+                    let (o, r) = self.canonical(&o, &r);
+                    meta.mounts.push(Mount { path: l.path.clone(), id: PackageId::github(&o, &r, &l.commit) });
+                }
+                Err(e) => meta.skipped.push(format!("{}: {e}", l.path)),
+            }
+        }
+        std::fs::create_dir_all(meta_file.parent().unwrap())?;
+        std::fs::write(&meta_file, serde_json::to_string_pretty(&meta)?)?;
+        Ok(meta.mounts)
+    }
+
+    /// Canonical repository name, cached per machine (see [`crate::github::canonical`]).
+    pub fn canonical(&self, org: &str, repo: &str) -> (String, String) {
+        let file = self.root.join("meta").join("canonical.json");
+        let mut map: BTreeMap<String, String> =
+            std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let key = format!("{}/{}", org.to_lowercase(), repo.to_lowercase());
+        if let Some(v) = map.get(&key)
+            && let Some((o, r)) = v.split_once('/')
+        {
+            return (o.to_string(), r.to_string());
+        }
+        let (o, r) = crate::github::canonical(org, repo);
+        map.insert(key, format!("{o}/{r}"));
+        let _ = std::fs::create_dir_all(file.parent().unwrap());
+        let _ = std::fs::write(&file, serde_json::to_string_pretty(&map).unwrap_or_default());
+        (o, r)
+    }
+
+    /// The package with all its submodules mounted, recursively (see module docs).
+    pub fn view(&self, id: &PackageId) -> Result<PathBuf> {
+        let dir = self.root.join("views").join(id.dir());
+        if dir.join(".spm-view-complete").exists() {
+            return Ok(dir);
+        }
+        let (pristine, _) = self.pristine(id)?;
+        let tmp = tmp_sibling(&dir);
+        let _ = std::fs::remove_dir_all(&tmp);
+        link_tree(&pristine, &tmp)?;
+        for m in self.mounts(id)? {
+            let child = self.view(&m.id).with_context(|| format!("mounting {} at {} in {id}", m.id, m.path))?;
+            let at = tmp.join(&m.path);
+            let _ = std::fs::remove_dir_all(&at);
+            link_tree(&child, &at)?;
+            let _ = std::fs::remove_file(at.join(".spm-view-complete"));
+        }
+        std::fs::write(tmp.join(".spm-view-complete"), "")?;
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.parent().unwrap())?;
+        std::fs::rename(&tmp, &dir)?;
+        Ok(dir)
+    }
+
+    /// Which package owns a path inside `view(root)`: walks mounts from the root package.
+    /// Returns (package, path inside that package).
+    pub fn owner_in_view(&self, root: &PackageId, rel: &str) -> Result<(PackageId, String)> {
+        let mut pkg = root.clone();
+        let mut rest = rel.to_string();
+        'outer: loop {
+            for m in self.mounts(&pkg)? {
+                if let Some(r) = rest.strip_prefix(&format!("{}/", m.path)) {
+                    rest = r.to_string();
+                    pkg = m.id;
+                    continue 'outer;
+                }
+            }
+            return Ok((pkg, rest));
+        }
+    }
+}
+
+fn tmp_sibling(dir: &Path) -> PathBuf {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    dir.with_file_name(format!(".{name}.tmp-{}", std::process::id()))
+}
+
+/// Recreate `src` at `dst` with hard links (copies where linking fails).
+pub fn link_tree(src: &Path, dst: &Path) -> Result<()> {
+    for e in walkdir::WalkDir::new(src) {
+        let e = e?;
+        let rel = e.path().strip_prefix(src)?;
+        let out = dst.join(rel);
+        if e.file_type().is_dir() {
+            std::fs::create_dir_all(&out)?;
+        } else if e.file_type().is_file() {
+            if std::fs::hard_link(e.path(), &out).is_err() {
+                std::fs::copy(e.path(), &out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copy `src` to `dst` as independent files (never links: installed files get rewritten).
+pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    for e in walkdir::WalkDir::new(src) {
+        let e = e?;
+        let rel = e.path().strip_prefix(src)?;
+        let out = dst.join(rel);
+        if e.file_type().is_dir() {
+            std::fs::create_dir_all(&out)?;
+        } else if e.file_type().is_file() {
+            std::fs::copy(e.path(), &out)?;
+        }
+    }
+    Ok(())
+}

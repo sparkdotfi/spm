@@ -1,0 +1,121 @@
+use crate::{PackageId, Target};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub const LOCK_FILE: &str = "spm.lock";
+pub const LOCK_FORMAT: u32 = 1;
+
+/// `spm.lock`: the fully resolved graph. `spm install` is a pure function of this file.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Lockfile {
+    pub format: u32,
+    /// spm major version: fixes the rewrite algorithm.
+    pub spm: u32,
+    /// forge release whose resolution logic produced the import tables.
+    pub forge_resolver: String,
+    /// Direct dependencies: manifest key -> package.
+    #[serde(default)]
+    pub direct: BTreeMap<String, DirectDep>,
+    #[serde(default, rename = "package")]
+    pub packages: Vec<LockedPackage>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectDep {
+    pub package: PackageId,
+    /// The request this was resolved from (`DepSpec::requested`); a changed request re-resolves.
+    pub requested: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedPackage {
+    pub id: PackageId,
+    /// Tree hash of the pristine upstream tree.
+    pub pristine: String,
+    /// Tree hash of the installed (rewritten) tree.
+    pub installed: String,
+    /// npm registry integrity (sha512), for npm packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
+    /// Packages this one imports from.
+    #[serde(default)]
+    pub deps: Vec<PackageId>,
+    /// Imports that could not be resolved: `file: "import"`. Left untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<String>,
+    /// Undeclared npm dependencies resolved the way npm's hoisted node_modules would.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phantom: Vec<String>,
+    /// Per file, every import that is rewritten: import string -> target.
+    #[serde(default)]
+    pub imports: BTreeMap<String, BTreeMap<String, Target>>,
+}
+
+impl Lockfile {
+    pub fn new() -> Self {
+        Self {
+            format: LOCK_FORMAT,
+            spm: crate::SPM_MAJOR,
+            forge_resolver: crate::FORGE_RESOLVER.to_string(),
+            direct: BTreeMap::new(),
+            packages: vec![],
+        }
+    }
+
+    pub fn load(root: &Path) -> Result<Option<Self>> {
+        let p = root.join(LOCK_FILE);
+        if !p.exists() {
+            return Ok(None);
+        }
+        let s = std::fs::read_to_string(&p)?;
+        let l: Self = toml::from_str(&s).with_context(|| format!("parsing {}", p.display()))?;
+        anyhow::ensure!(l.format == LOCK_FORMAT, "unsupported lockfile format {}", l.format);
+        anyhow::ensure!(
+            l.spm == crate::SPM_MAJOR,
+            "lockfile was written by spm major version {}, this is {}",
+            l.spm,
+            crate::SPM_MAJOR
+        );
+        Ok(Some(l))
+    }
+
+    pub fn save(&self, root: &Path) -> Result<()> {
+        let mut l = self.clone();
+        l.packages.sort_by(|a, b| a.id.cmp(&b.id));
+        for p in &mut l.packages {
+            p.deps.sort();
+            p.deps.dedup();
+            p.unresolved.sort();
+            p.phantom.sort();
+        }
+        std::fs::write(root.join(LOCK_FILE), toml::to_string_pretty(&l)?)?;
+        Ok(())
+    }
+
+    pub fn get(&self, id: &PackageId) -> Option<&LockedPackage> {
+        self.packages.iter().find(|p| &p.id == id)
+    }
+
+    /// Repositories present at more than one version: name -> versions.
+    pub fn duplicates(&self) -> BTreeMap<String, Vec<PackageId>> {
+        let mut by: BTreeMap<String, Vec<PackageId>> = BTreeMap::new();
+        for p in &self.packages {
+            by.entry(p.id.name()).or_default().push(p.id.clone());
+        }
+        by.retain(|_, v| v.len() > 1);
+        by
+    }
+
+    /// Packages that depend on `id`.
+    pub fn dependents(&self, id: &PackageId) -> Vec<PackageId> {
+        self.packages.iter().filter(|p| p.deps.contains(id)).map(|p| p.id.clone()).collect()
+    }
+}
+
+impl Default for Lockfile {
+    fn default() -> Self {
+        Self::new()
+    }
+}

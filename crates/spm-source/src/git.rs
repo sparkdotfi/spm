@@ -1,0 +1,197 @@
+//! Git access through the user's own `git` binary and configuration.
+//!
+//! Two bare repositories per GitHub repository live in the store:
+//! - `<repo>.git`: shallow fetches of exact commits, for their file contents;
+//! - `<repo>.history.git`: commit history without trees or blobs (`--filter=tree:0`), to check
+//!   that a commit is reachable from a tag or the default branch.
+
+use crate::run;
+use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub struct Repo {
+    pub org: String,
+    pub repo: String,
+    content: PathBuf,
+    history: PathBuf,
+}
+
+/// A submodule pinned inside a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gitlink {
+    pub path: String,
+    pub commit: String,
+    /// URL from `.gitmodules`, if the gitlink has an entry there.
+    pub url: Option<String>,
+}
+
+/// How a commit is reachable from the repository's refs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reachability {
+    DefaultBranch(String),
+    Tag(String),
+    /// Only on another branch: allowed by git, rejected by spm.
+    OtherBranch(String),
+    /// Not reachable from any branch or tag (fork network or deleted branch).
+    Unreachable,
+}
+
+fn git(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").env("GIT_LFS_SKIP_SMUDGE", "1").env("HOME", crate::user_home());
+    c
+}
+
+fn init_bare(dir: &Path, url: &str) -> Result<()> {
+    if !dir.join("HEAD").exists() {
+        std::fs::create_dir_all(dir)?;
+        run(Command::new("git").args(["init", "-q", "--bare"]).arg(dir))?;
+        run(git(dir).args(["remote", "add", "origin", url]))?;
+    }
+    Ok(())
+}
+
+impl Repo {
+    pub fn open(store_git: &Path, org: &str, repo: &str) -> Result<Self> {
+        let base = store_git.join(org);
+        let content = base.join(format!("{repo}.git"));
+        let history = base.join(format!("{repo}.history.git"));
+        let url = crate::github::fetch_url(org, repo);
+        init_bare(&content, &url)?;
+        Ok(Self { org: org.into(), repo: repo.into(), content, history })
+    }
+
+    fn url(&self) -> String {
+        crate::github::fetch_url(&self.org, &self.repo)
+    }
+
+    /// `ls-remote`: (HEAD's branch, HEAD sha, tags peeled to commits).
+    pub fn remote_refs(&self) -> Result<RemoteRefs> {
+        let out = run(git(&self.content).args(["ls-remote", "--symref", "origin"]))
+            .with_context(|| format!("listing refs of {}/{}", self.org, self.repo))?;
+        let mut r = RemoteRefs::default();
+        for line in String::from_utf8_lossy(&out).lines() {
+            if let Some(rest) = line.strip_prefix("ref: refs/heads/") {
+                r.default_branch = rest.split('\t').next().unwrap_or_default().to_string();
+                continue;
+            }
+            let Some((sha, name)) = line.split_once('\t') else { continue };
+            if name == "HEAD" {
+                r.head = sha.to_string();
+            } else if let Some(t) = name.strip_prefix("refs/tags/") {
+                match t.strip_suffix("^{}") {
+                    Some(peeled) => {
+                        r.tags.insert(peeled.to_string(), sha.to_string());
+                    }
+                    None => {
+                        r.tags.entry(t.to_string()).or_insert_with(|| sha.to_string());
+                    }
+                }
+            }
+        }
+        if r.head.is_empty() {
+            bail!("{}/{} has no HEAD", self.org, self.repo);
+        }
+        Ok(r)
+    }
+
+    pub fn has_commit(&self, sha: &str) -> bool {
+        git(&self.content).args(["cat-file", "-e", &format!("{sha}^{{commit}}")]).output().map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    /// Make the commit's full tree available locally.
+    pub fn fetch_commit(&self, sha: &str) -> Result<()> {
+        if !self.has_commit(sha) {
+            run(git(&self.content).args(["fetch", "-q", "--depth", "1", "origin", sha]))
+                .with_context(|| format!("fetching {}/{}@{sha}", self.org, self.repo))?;
+        }
+        Ok(())
+    }
+
+    /// Write the commit's tree (without submodules) into `dest`.
+    pub fn extract(&self, sha: &str, dest: &Path) -> Result<()> {
+        self.fetch_commit(sha)?;
+        let tar = run(git(&self.content).args(["archive", "--format=tar", sha]))?;
+        std::fs::create_dir_all(dest)?;
+        tar::Archive::new(&tar[..]).unpack(dest).with_context(|| format!("unpacking into {}", dest.display()))?;
+        Ok(())
+    }
+
+    /// Submodules pinned in the commit, with their `.gitmodules` URLs.
+    pub fn gitlinks(&self, sha: &str) -> Result<Vec<Gitlink>> {
+        self.fetch_commit(sha)?;
+        let tree = run(git(&self.content).args(["ls-tree", "-r", "-z", sha]))?;
+        let mut links = Vec::new();
+        for entry in tree.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let e = String::from_utf8_lossy(entry);
+            let Some((meta, path)) = e.split_once('\t') else { continue };
+            let mut m = meta.split(' ');
+            if m.next() == Some("160000") {
+                let commit = m.nth(1).unwrap_or_default().to_string();
+                links.push(Gitlink { path: path.to_string(), commit, url: None });
+            }
+        }
+        if links.is_empty() {
+            return Ok(links);
+        }
+        let cfg = git(&self.content).args(["config", "--blob", &format!("{sha}:.gitmodules"), "--list"]).output()?;
+        let cfg = String::from_utf8_lossy(&cfg.stdout);
+        let mut by_name: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+        for line in cfg.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some(k) = k.strip_prefix("submodule.") else { continue };
+            if let Some(name) = k.strip_suffix(".path") {
+                by_name.entry(name.to_string()).or_default().0 = Some(v.to_string());
+            } else if let Some(name) = k.strip_suffix(".url") {
+                by_name.entry(name.to_string()).or_default().1 = Some(v.to_string());
+            }
+        }
+        for l in &mut links {
+            l.url = by_name.values().find(|(p, _)| p.as_deref() == Some(&l.path)).and_then(|(_, u)| u.clone());
+        }
+        Ok(links)
+    }
+
+    /// Is `sha` reachable from the default branch or a tag?
+    pub fn reachability(&self, sha: &str, refs: &RemoteRefs) -> Result<Reachability> {
+        init_bare(&self.history, &self.url())?;
+        let h = &self.history;
+        if !git(h).args(["cat-file", "-e", &format!("{sha}^{{commit}}")]).output()?.status.success() {
+            run(git(h).args([
+                "fetch",
+                "-q",
+                "--filter=tree:0",
+                "--tags",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ]))
+            .with_context(|| format!("fetching history of {}/{}", self.org, self.repo))?;
+        }
+        if !git(h).args(["cat-file", "-e", &format!("{sha}^{{commit}}")]).output()?.status.success() {
+            return Ok(Reachability::Unreachable);
+        }
+        let def = format!("refs/remotes/origin/{}", refs.default_branch);
+        if git(h).args(["merge-base", "--is-ancestor", sha, &def]).output()?.status.success() {
+            return Ok(Reachability::DefaultBranch(refs.default_branch.clone()));
+        }
+        let tags = run(git(h).args(["tag", "--contains", sha]))?;
+        if let Some(t) = String::from_utf8_lossy(&tags).lines().next() {
+            return Ok(Reachability::Tag(t.to_string()));
+        }
+        let brs = run(git(h).args(["branch", "-r", "--contains", sha]))?;
+        if let Some(b) = String::from_utf8_lossy(&brs).lines().next() {
+            return Ok(Reachability::OtherBranch(b.trim().trim_start_matches("origin/").to_string()));
+        }
+        Ok(Reachability::Unreachable)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteRefs {
+    pub default_branch: String,
+    pub head: String,
+    /// tag name -> commit (peeled).
+    pub tags: BTreeMap<String, String>,
+}
