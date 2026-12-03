@@ -199,7 +199,9 @@ impl<'a> Resolver<'a> {
         {
             let rel = rel.to_string_lossy().replace('\\', "/");
             let (owner, inner) = self.store.owner_in_view(id, &rel)?;
-            if relative && &owner == id && inner == lexical_s {
+            if self.through_symlink(&owner, &inner)? {
+                res.unresolved.push(Unresolved { file: file.to_string(), import: imp.to_string(), reason: UnresolvedReason::Symlink });
+            } else if relative && &owner == id && inner == lexical_s {
                 res.local.push(inner);
             } else {
                 res.targets.insert(imp.to_string(), Target { package: owner, path: inner });
@@ -208,7 +210,9 @@ impl<'a> Resolver<'a> {
         }
         // Relative imports staying inside the package are kept as they are.
         if relative {
-            if pristine.join(&lexical).is_file() {
+            if through_symlink(pristine, &lexical_s) {
+                res.unresolved.push(Unresolved { file: file.to_string(), import: imp.to_string(), reason: UnresolvedReason::Symlink });
+            } else if pristine.join(&lexical).is_file() {
                 res.local.push(lexical_s);
             } else {
                 res.unresolved.push(Unresolved { file: file.to_string(), import: imp.to_string(), reason: UnresolvedReason::NotFound });
@@ -217,6 +221,9 @@ impl<'a> Resolver<'a> {
         }
         // 2. npm semantics: workspaces, declared dependencies, phantom dependencies.
         match self.npm.resolve(self.store, id, pristine, file, imp)? {
+            Some((t, _)) if self.through_symlink(&t.package, &t.path)? => {
+                res.unresolved.push(Unresolved { file: file.to_string(), import: imp.to_string(), reason: UnresolvedReason::Symlink });
+            }
             Some((t, phantom)) => {
                 if let Some(via) = phantom {
                     res.phantom.push(Phantom { file: file.to_string(), import: imp.to_string(), provider: t.package.clone(), via });
@@ -226,6 +233,11 @@ impl<'a> Resolver<'a> {
             None => res.unresolved.push(Unresolved { file: file.to_string(), import: imp.to_string(), reason: UnresolvedReason::NotFound }),
         }
         Ok(())
+    }
+
+    /// Whether `path` in `package` is a symlink or inside a symlinked folder.
+    fn through_symlink(&self, package: &PackageId, path: &str) -> Result<bool> {
+        Ok(through_symlink(&self.store.pristine(package)?.0, path))
     }
 
     /// Produce a lockfile for `manifest`.
@@ -375,7 +387,9 @@ impl<'a> Resolver<'a> {
         }
         let symlinks = spm_store::symlinks(&pristine);
         if !symlinks.is_empty() {
-            tracing::info!("    note: {id} contains {} symlinked non-Solidity file(s), not installed (listed in spm.lock)", symlinks.len());
+            let shown: Vec<&str> = symlinks.iter().take(5).map(String::as_str).collect();
+            let more = if symlinks.len() > shown.len() { format!(" and {} more", symlinks.len() - shown.len()) } else { String::new() };
+            tracing::warn!("    warning: {id}: ignored {} symlink(s), not installed (listed in spm.lock): {}{more}", symlinks.len(), shown.join(", "));
         }
         let mut locked = LockedPackage {
             id,
@@ -422,6 +436,15 @@ fn resolve_github_spec(store: &Store, key: &str, spec: &DepSpec) -> Result<Packa
 }
 
 /// Every `.sol` file under `dir`, relative and `/`-separated, sorted.
+/// Whether `rel` under `root` is a symlink or inside a symlinked folder.
+pub fn through_symlink(root: &Path, rel: &str) -> bool {
+    let mut at = root.to_path_buf();
+    rel.split('/').filter(|c| !c.is_empty() && *c != ".").any(|c| {
+        at.push(c);
+        std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink())
+    })
+}
+
 pub fn solidity_files(dir: &Path) -> Vec<String> {
     let mut out: Vec<String> = walkdir::WalkDir::new(dir)
         .into_iter()

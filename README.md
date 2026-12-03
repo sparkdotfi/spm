@@ -368,8 +368,11 @@ but has not been tested.
   worth replacing before forge integration.
 - **No tests build with a real solc or forge yet**: the end-to-end suite stops at the lockfile and
   `lib/`. A separate CI job that compiles is planned.
-- **Not supported:** git LFS, npm alias specs (`npm:`), and symlinked Solidity files or folders
-  inside packages. Other symlinked files are not installed, and are listed in the lockfile.
+- **Not supported:** git LFS and npm alias specs (`npm:`).
+- **Symlinks inside packages are ignored, with a warning.** They are not installed and are listed in
+  the lockfile (`symlinks`). In practice they are used by tests and scripts, which spm doesn't
+  resolve. If a resolved file does import through one, that import is recorded as unresolved
+  (`reason = "symlink"`) and warned about, rather than pointing at a file `lib/` doesn't have.
 - **Dependencies' tests and scripts** (`test/`, `script/`, `*.t.sol`, `*.s.sol`, `certora/`,
   `examples/`) are installed but not rewritten. You can't import them.
 

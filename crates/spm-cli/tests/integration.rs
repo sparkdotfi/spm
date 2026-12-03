@@ -511,18 +511,37 @@ fn check_scans_the_folders_foundry_toml_sets() {
     assert!(out.contains("tests/C.t.sol: import \"forge-std/Test.sol\" is not relative"), "{out}");
 }
 
-/// Bug 2: a package containing a symlink must fail loudly, not install without the linked file.
+/// A package containing symlinks (a `.sol` file, a folder) is accepted with a warning. The links
+/// are not installed and are listed in the lockfile; an import through one is recorded as
+/// unresolved instead of silently pointing at a file `lib/` doesn't have.
 #[test]
-fn packages_with_symlinks_are_rejected() {
+fn symlinks_in_packages_are_ignored_with_a_warning() {
     let w = World::new();
     let r = w.repo("acme", "linky");
     r.write("src/Real.sol", &sol("contract Real {}"));
+    r.write("shared/Shared.sol", &sol("contract Shared {}"));
     std::os::unix::fs::symlink("Real.sol", r.dir.join("src/Alias.sol")).unwrap();
-    r.commit("with a symlink");
+    std::fs::create_dir_all(r.dir.join("test")).unwrap();
+    std::os::unix::fs::symlink("../shared", r.dir.join("test/shared")).unwrap();
+    r.write("test/T.t.sol", &sol("import \"./shared/Shared.sol\";\nimport \"../src/Alias.sol\";"));
+    r.write("src/Uses.sol", &sol("import \"./Alias.sol\";\nimport \"./Real.sol\";"));
+    let c = r.commit("with symlinks");
     let p = w.project("p");
-    let out = p.spm(&["add", "acme/linky"]).err();
-    assert!(out.contains("`src/Alias.sol` is a symlink"), "{out}");
-    assert!(!p.dir.join("spm.lock").exists());
+    let out = p.spm(&["add", "acme/linky"]).ok();
+    assert!(out.contains("ignored 2 symlink(s), not installed (listed in spm.lock): src/Alias.sol, test/shared"), "{out}");
+    assert!(out.contains("src/Uses.sol: \"./Alias.sol\" goes through a symlink"), "{out}");
+    let lock = p.read("spm.lock");
+    assert!(lock.contains("symlinks = [\n    \"src/Alias.sol\",\n    \"test/shared\",\n]"), "{lock}");
+    assert!(lock.contains("import = \"./Alias.sol\"\nreason = \"symlink\""), "{lock}");
+    // Tests aren't resolved, so their imports through symlinks don't count.
+    assert!(!lock.contains("Shared.sol"), "{lock}");
+    let dir = p.dir.join(Repo::lib_dir("acme", "linky", &c));
+    assert!(dir.join("src/Real.sol").is_file() && dir.join("shared/Shared.sol").is_file());
+    assert!(!dir.join("src/Alias.sol").exists() && !dir.join("test/shared").exists());
+    // A fresh store gives the same lockfile.
+    let p2 = w.project("p2");
+    p2.spm_with(&["add", "acme/linky"], "fresh").ok();
+    assert_eq!(p2.read("spm.lock"), lock);
 }
 
 /// Bug 4: the lockfile keeps each direct dependency's request field by field; only a changed

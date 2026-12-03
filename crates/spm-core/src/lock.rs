@@ -50,8 +50,8 @@ pub struct LockedPackage {
     /// was accepted anyway (`--allow-unreleased-transitive`, transitive dependencies only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreleased: Option<Unreleased>,
-    /// Symlinked non-Solidity files in the package. Symlinks are never installed; these are
-    /// listed so their absence from `lib/` is visible.
+    /// Symlinks in the package (files or folders). Symlinks are never installed; they are listed so
+    /// their absence from `lib/` is visible, and an import through one is `unresolved`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symlinks: Vec<String>,
     /// Undeclared npm dependencies resolved the way npm's hoisted node_modules would.
@@ -169,6 +169,8 @@ pub enum UnresolvedReason {
     NotFound,
     /// An import path contains an escape sequence, which spm doesn't decode.
     EscapedPath,
+    /// The imported file is a symlink or inside a symlinked folder: symlinks are not installed.
+    Symlink,
 }
 
 /// An import of an npm package that isn't declared, resolved the way npm's hoisted
@@ -206,6 +208,7 @@ impl std::fmt::Display for Unresolved {
         match self.reason {
             UnresolvedReason::NotFound => write!(f, "{}: \"{}\"", self.file, self.import),
             UnresolvedReason::EscapedPath => write!(f, "{}: an import path contains an escape sequence", self.file),
+            UnresolvedReason::Symlink => write!(f, "{}: \"{}\" goes through a symlink, which is not installed", self.file, self.import),
         }
     }
 }

@@ -10,7 +10,7 @@
 //!   the package; files are hard links into `pristine/`, never modified.
 
 use spm_source::git::{Reachability, RemoteRefs, Repo};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use spm_core::PackageId;
 use std::collections::BTreeMap;
@@ -174,13 +174,8 @@ impl Store {
                 integrity = Some(integ);
             }
         }
-        // Symlinks are not installed (DESIGN.md non-goals). One that could hide Solidity code (a
-        // `.sol` file or a directory) would leave the package incomplete, so it is an error; other
-        // symlinked files are listed in the lockfile (see `symlinks`).
-        if let Some(link) = symlinks(&tmp).into_iter().find(|l| l.ends_with(".sol") || tmp.join(l).is_dir()) {
-            let _ = std::fs::remove_dir_all(&tmp);
-            bail!("{id}: `{link}` is a symlink to Solidity code or a directory; packages containing such symlinks are not supported");
-        }
+        // Symlinks stay in the pristine tree, but are never installed or hashed: they are listed in
+        // the lockfile (`symlinks`), and an import through one is unresolved (see spm-resolve).
         std::fs::create_dir_all(dir.parent().unwrap())?;
         std::fs::rename(&tmp, &dir)?;
         Ok((dir, integrity))

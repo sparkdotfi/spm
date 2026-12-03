@@ -20,7 +20,7 @@ Status: draft, design agreed, no implementation yet.
 - Merging different versions of a package into one. Different commits are different packages (see §6).
 - Local-path or unpublished dependencies, and overrides that point at them.
 - Installing a subfolder of a repo. A package is always the whole repo or the whole npm tarball.
-- Git LFS, and symlinks inside packages: a symlinked `.sol` file or directory is an error; any other symlinked file is not installed and is listed in the lockfile (`symlinks`). LayerZero-v2, for example, symlinks Move files between chains.
+- Git LFS. Symlinks inside packages are ignored with a warning: never installed, listed in the lockfile (`symlinks`), and an import through one (a symlinked file, or a file inside a symlinked folder) is recorded as unresolved with `reason = "symlink"`. Packages use them in tests and scripts, which aren't resolved; LayerZero-v2, for example, symlinks Move files between chains. npm tarball links are skipped with a warning.
 - Recovering packages whose upstream has disappeared.
 - Making dependencies' own tests and scripts compile.
 

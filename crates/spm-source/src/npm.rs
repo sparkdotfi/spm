@@ -102,11 +102,9 @@ pub fn fetch_tarball(url: &str, integrity: &str, dest: &Path) -> Result<()> {
         let mut entry = entry?;
         let kind = entry.header().entry_type();
         if kind.is_symlink() || kind.is_hard_link() {
-            let p = entry.path()?.display().to_string();
-            if p.ends_with(".sol") {
-                bail!("{url}: `{p}` is a symlink to Solidity code; packages containing such symlinks are not supported");
-            }
-            continue; // not installed, like symlinks in GitHub packages
+            // Not installed, like symlinks in GitHub packages; an import of it is then unresolved.
+            tracing::warn!("    warning: {url}: `{}` is a link; ignored", entry.path()?.display());
+            continue;
         }
         if !kind.is_file() {
             continue;

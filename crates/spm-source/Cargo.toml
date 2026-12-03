@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+tracing.workspace = true
 spm-core.workspace = true
 anyhow.workspace = true
 base64.workspace = true
