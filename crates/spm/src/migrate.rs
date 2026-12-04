@@ -40,6 +40,8 @@ pub struct MigrateReport {
     pub direct_dependencies: usize,
     pub outcome: crate::LockOutcome,
     /// Packages that were nested submodules but are imported by the project, so became direct.
+    /// Submodules pinned to unreleased commits: migrated with `allow_unreleased = true`.
+    pub unreleased: Vec<UnreleasedPin>,
     pub promoted: Vec<PackageId>,
     /// Project imports that didn't resolve in the current checkout.
     pub unresolved: Vec<String>,
@@ -81,8 +83,9 @@ pub fn migrate(store: &Store, root: &Path, keep_existing: bool) -> Result<Migrat
     let (local_sources, resolved_in_place) = register_local(store, root);
     let files = project::source_files(root)?;
     let plan = plan(store, root, &mounts, &files)?;
-    let manifest = manifest_for(root, &plan.needed)?;
-    let outcome = crate::lock(store, root, &manifest, false)?;
+    let mut manifest = manifest_for(root, &plan.needed)?;
+    let mut outcome = crate::lock_with(store, root, &manifest, false, true)?;
+    let unreleased = allow_unreleased(root, &mut manifest, &mut outcome.lock)?;
     manifest.save(root)?;
     let applied = record_and_apply(root, &files, &plan.edits, !keep_existing)?;
     let finish = if keep_existing { None } else { Some(finish(store, root, &mounts)?) };
@@ -91,6 +94,7 @@ pub fn migrate(store: &Store, root: &Path, keep_existing: bool) -> Result<Migrat
         resolved_in_place,
         direct_dependencies: manifest.dependencies.len(),
         outcome,
+        unreleased,
         promoted: plan.needed.keys().filter(|id| !mounts.iter().any(|m| &m.id == *id)).cloned().collect(),
         unresolved: plan.unresolved,
         edits: plan.edits,
@@ -251,6 +255,35 @@ fn plan(store: &Store, root: &Path, mounts: &[Mount], files: &[SourceFile]) -> R
         }
     }
     Ok(plan)
+}
+
+/// A submodule pinned to a commit that is not on its default branch or a tag. Migrated with
+/// `allow_unreleased = true`, to be moved to a released commit later.
+#[derive(Debug)]
+pub struct UnreleasedPin {
+    /// Its key in `spm.toml`.
+    pub key: String,
+    pub package: PackageId,
+    pub unreleased: spm_core::Unreleased,
+}
+
+/// Step 4b: set `allow_unreleased` on exactly the direct dependencies whose commit the lock
+/// recorded as unreleased, in `spm.toml` and in the lockfile's record of the request, so the
+/// lockfile is what locking the saved `spm.toml` gives. Every other dependency keeps the rule.
+fn allow_unreleased(root: &Path, manifest: &mut Manifest, lock: &mut spm_core::Lockfile) -> Result<Vec<UnreleasedPin>> {
+    let mut pins = Vec::new();
+    for (key, d) in lock.direct.iter_mut() {
+        let Some(u) = lock.packages.iter().find(|p| p.id == d.package).and_then(|p| p.unreleased.clone()) else { continue };
+        d.requested.allow_unreleased = true;
+        if let Some(spec) = manifest.dependencies.get_mut(key) {
+            spec.allow_unreleased = true;
+        }
+        pins.push(UnreleasedPin { key: key.clone(), package: d.package.clone(), unreleased: u });
+    }
+    if !pins.is_empty() {
+        lock.save(root)?;
+    }
+    Ok(pins)
 }
 
 /// Which package owns a project-relative path, walking submodule mounts. None = the project.

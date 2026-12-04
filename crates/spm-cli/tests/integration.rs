@@ -407,6 +407,47 @@ fn migrate_completes_the_migration() {
     assert!(!p.git(&["status", "--porcelain"]).is_empty());
 }
 
+/// A submodule pinned to a commit on a feature branch migrates with `allow_unreleased = true` and a
+/// warning naming it; the other submodule keeps the normal rule. The lockfile is exactly what
+/// re-locking the saved spm.toml gives.
+#[test]
+fn migrate_allows_unreleased_submodule_pins_and_warns_about_each() {
+    let w = World::new();
+    let (_, l) = lib(&w);
+    let f = w.repo("acme", "feat");
+    f.write("src/F.sol", &sol("contract F0 {}"));
+    f.commit("main");
+    f.git(&["checkout", "-q", "-b", "feature"]);
+    f.write("src/F.sol", &sol("contract F {}"));
+    let fc = f.commit("unmerged work");
+    f.git(&["checkout", "-q", "main"]);
+
+    let p = w.project("p");
+    p.write("foundry.toml", "[profile.default]\nsrc = \"src\"\nremappings = [\"lib-x/=lib/lib/src/\", \"feat/=lib/feat/src/\"]\n");
+    p.write("src/P.sol", &sol("import { Lib } from \"lib-x/Lib.sol\";\nimport { F } from \"feat/F.sol\";\n\ncontract P is Lib, F {}"));
+    p.submodule("lib/lib", "acme", "lib", &l);
+    p.submodule("lib/feat", "acme", "feat", &fc);
+    p.commit("project");
+
+    let out = p.spm(&["migrate"]).ok();
+    assert!(
+        out.contains(&format!("warning: `feat` (github/acme/feat@{fc}) is pinned to a commit only on branch `feature`, not on the default branch or a tag; migrated with `allow_unreleased = true` in spm.toml")),
+        "{out}"
+    );
+    assert!(!out.contains("`lib` (github/acme/lib"), "{out}");
+    assert!(!out.contains("spm add"), "{out}");
+    let manifest = p.read("spm.toml");
+    assert_eq!(manifest.matches("allow_unreleased = true").count(), 1, "{manifest}");
+    let feat = &manifest[manifest.find("[dependencies.feat]").expect("feat in spm.toml")..];
+    assert!(feat.lines().take(4).any(|l| l == "allow_unreleased = true"), "{manifest}");
+    let lock = p.read("spm.lock");
+    assert!(lock.contains("reason = \"other-branch\"\nbranch = \"feature\""), "{lock}");
+    assert!(p.spm(&["check"]).ok().contains("direct dependency `feat`, allowed in spm.toml"));
+    // Re-locking the saved spm.toml changes nothing.
+    p.spm(&["update"]).ok();
+    assert_eq!(p.read("spm.lock"), lock);
+}
+
 /// The full migration edits the project, so it refuses to run over uncommitted changes.
 #[test]
 fn migrate_requires_committed_changes() {

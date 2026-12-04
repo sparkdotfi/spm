@@ -246,6 +246,8 @@ stops a fork's commit posing as the real package. `--allow-unreleased` lifts the
 dependency, for example a fix that hasn't been merged yet. It is saved as `allow_unreleased = true`
 in `spm.toml`, the commit is recorded in `spm.lock` as unreleased, and `add` and `spm check` warn
 about it. Remove the line from `spm.toml` and the next `spm update` rejects the commit again.
+`spm migrate` sets it by itself on submodules pinned to such commits (see
+[Migrating an existing project](#migrating-an-existing-project)).
 
 Every command takes `-q` (warnings only), `-v` or `-vv` (more detail), and `--root <dir>`.
 
@@ -303,7 +305,10 @@ spm migrate --keep-existing               # or: only write spm.toml, spm.lock, l
    submodule you import directly to a direct dependency;
 2. resolves your imports exactly as your current forge build does, writes `spm.toml` and
    `spm.lock`, and installs `lib/`. It reuses your submodule checkouts instead of downloading them
-   again, so this takes seconds to a minute;
+   again, so this takes seconds to a minute. A submodule pinned to a commit that isn't on its
+   default branch or a tag (unmerged work, say) is migrated anyway: that dependency, and only that
+   one, gets `allow_unreleased = true` in `spm.toml`, and a warning names it so you can move it to
+   a released commit later. Every other dependency keeps the normal rule;
 3. rewrites your imports to relative paths (every change is listed in `spm-migrate.json`);
 4. removes the submodules (working tree, index, `.gitmodules` and their git directories);
 5. removes `remappings` and `include_paths` from `foundry.toml`, sets

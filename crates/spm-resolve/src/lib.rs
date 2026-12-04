@@ -52,6 +52,10 @@ pub struct Resolver<'a> {
     direct: BTreeSet<PackageId>,
     /// Direct dependencies whose request sets `allow_unreleased`.
     allow_unreleased: BTreeSet<PackageId>,
+    /// Accept every direct dependency's unreleased commit (recorded in the lockfile as usual).
+    /// `spm migrate` sets this: the project's submodules pin those commits, and it then marks the
+    /// dependencies that needed it with `allow_unreleased` in `spm.toml`.
+    pub accept_unreleased_direct: bool,
     /// The name each GitHub commit was first claimed under (see [`Resolver::claim`]).
     claims: Claims,
     /// Per-package file resolutions (loaded from / saved to the store).
@@ -68,6 +72,7 @@ impl<'a> Resolver<'a> {
             npm: npm::Npm::default(),
             direct: BTreeSet::new(),
             allow_unreleased: BTreeSet::new(),
+            accept_unreleased_direct: false,
             claims: Claims::default(),
             cache: BTreeMap::new(),
             dirty: BTreeSet::new(),
@@ -362,13 +367,13 @@ impl<'a> Resolver<'a> {
         let deps: Vec<PackageId> = a.deps.into_iter().collect();
         let prev = previous.and_then(|p| p.get(&id));
         let direct = self.direct.contains(&id);
-        let allowed = self.allow_unreleased.contains(&id);
+        let allowed = self.allow_unreleased.contains(&id) || self.accept_unreleased_direct;
         // A direct dependency recorded as unreleased whose request no longer allows it.
         if let Some(u) = prev.and_then(|p| p.unreleased.as_ref())
             && direct
             && !allowed
         {
-            anyhow::bail!("{id}: commit is {u}, not on the default branch or a tag; pin a released commit, or pass --allow-unreleased to `spm add`");
+            anyhow::bail!("{id}: commit is {u}, not on the default branch or a tag; {UNRELEASED_HINT}");
         }
         if let Some(prev) = prev
             && prev.imports == a.imports
@@ -386,10 +391,15 @@ impl<'a> Resolver<'a> {
             let r = r.with_context(|| format!("checking {id} against the commit rule"))?;
             if !r.released() {
                 if direct && !allowed {
-                    anyhow::bail!("{}, or pass --allow-unreleased to `spm add`", r.explain(&id));
+                    anyhow::bail!("{}; {UNRELEASED_HINT}", r.explain(&id));
                 }
-                let why = if direct { "allowed by `allow_unreleased` in spm.toml" } else { "a dependency of a dependency" };
-                tracing::warn!("    warning: {} ({why}: accepted and recorded in spm.lock)", r.explain(&id));
+                if direct && !self.allow_unreleased.contains(&id) {
+                    // spm migrate: it warns about these itself, once the dependencies are named.
+                    tracing::info!("    {} (pinned by a project submodule: accepted)", r.explain(&id));
+                } else {
+                    let why = if direct { "allowed by `allow_unreleased` in spm.toml" } else { "a dependency of a dependency" };
+                    tracing::warn!("    warning: {} ({why}: accepted and recorded in spm.lock)", r.explain(&id));
+                }
                 unreleased = r.unreleased();
             }
         }
@@ -451,6 +461,10 @@ fn resolve_github_spec(store: &Store, key: &str, spec: &DepSpec) -> Result<Packa
 }
 
 /// Every `.sol` file under `dir`, relative and `/`-separated, sorted.
+/// How to get past the commit rule for a direct dependency, for error messages.
+const UNRELEASED_HINT: &str =
+    "move to a released commit, or set `allow_unreleased = true` on this dependency in spm.toml to accept it (`spm add --commit <sha> --allow-unreleased` does this)";
+
 /// Whether `rel` under `root` is a symlink or inside a symlinked folder.
 pub fn through_symlink(root: &Path, rel: &str) -> bool {
     let mut at = root.to_path_buf();

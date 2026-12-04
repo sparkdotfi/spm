@@ -258,7 +258,7 @@ impl Reachability {
     pub fn explain(&self, id: &spm_core::PackageId) -> String {
         match self {
             Self::OtherBranch(b) => {
-                format!("{id}: commit is only on branch `{b}`, not on the default branch or a tag; pin a released commit")
+                format!("{id}: commit is only on branch `{b}`, not on the default branch or a tag")
             }
             Self::Unreachable => format!("{id}: commit is not on any branch or tag (a deleted branch, or a commit from a fork)"),
             Self::DefaultBranch(_) | Self::Tag(_) => format!("{id}: released"),

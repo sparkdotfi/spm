@@ -42,8 +42,14 @@ pub struct LockOutcome {
 /// direct dependencies' requests), write `spm.lock`, install `lib/`, and point the project's
 /// imports at the new versions of changed direct dependencies.
 pub fn lock(store: &Store, root: &Path, manifest: &Manifest, update: bool) -> Result<LockOutcome> {
+    lock_with(store, root, manifest, update, false)
+}
+
+/// [`lock`], optionally accepting every direct dependency's unreleased commit (`spm migrate`).
+pub(crate) fn lock_with(store: &Store, root: &Path, manifest: &Manifest, update: bool, accept_unreleased_direct: bool) -> Result<LockOutcome> {
     let previous = Lockfile::load(root)?;
     let mut resolver = spm_resolve::Resolver::new(store);
+    resolver.accept_unreleased_direct = accept_unreleased_direct;
     let lock = resolver.lock(manifest, previous.as_ref(), update)?;
     lock.save(root)?;
     let install = spm_install::install(store, root, &lock)?;

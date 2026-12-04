@@ -204,6 +204,12 @@ fn run() -> Result<()> {
             for id in &r.promoted {
                 println!("note: project imports reach {id}, which was a nested submodule; it is now a direct dependency");
             }
+            for u in &r.unreleased {
+                println!(
+                    "warning: `{}` ({}) is pinned to a commit {}, not on the default branch or a tag; migrated with `allow_unreleased = true` in spm.toml. Move it to a released commit later",
+                    u.key, u.package, u.unreleased
+                );
+            }
             if !r.unresolved.is_empty() {
                 println!("warning: {} project import(s) did not resolve in the current checkout:", r.unresolved.len());
                 for u in &r.unresolved {
