@@ -239,8 +239,37 @@ fn direct_dependency_on_a_non_default_branch_is_rejected() {
 
     let p = w.project("p");
     let out = p.spm(&["add", "acme/br", "--commit", &f]).err();
-    assert!(out.contains("only on branch `feature`"), "{out}");
+    assert!(out.contains("only on branch `feature`") && out.contains("--allow-unreleased"), "{out}");
     assert!(!p.dir.join("spm.lock").exists());
+}
+
+/// `--allow-unreleased` accepts such a commit: saved in spm.toml, recorded in spm.lock as
+/// unreleased, and warned about by `add` and `check`. Taking it out of spm.toml rejects it again.
+#[test]
+fn allow_unreleased_accepts_a_direct_dependency_off_the_default_branch() {
+    let w = World::new();
+    let r = w.repo("acme", "br");
+    r.write("src/A.sol", &sol("contract A {}"));
+    r.commit("main");
+    r.git(&["checkout", "-q", "-b", "feature"]);
+    r.write("src/B.sol", &sol("contract B {}"));
+    let f = r.commit("feature");
+    r.git(&["checkout", "-q", "main"]);
+
+    let p = w.project("p");
+    assert!(p.spm(&["add", "acme/br", "--allow-unreleased"]).err().contains("--commit"));
+    let out = p.spm(&["add", "acme/br", "--commit", &f, "--allow-unreleased"]).ok();
+    assert!(out.contains("only on branch `feature`") && out.contains("allowed by `allow_unreleased` in spm.toml"), "{out}");
+    assert!(p.read("spm.toml").contains("allow_unreleased = true"), "{}", p.read("spm.toml"));
+    let lock = p.read("spm.lock");
+    assert!(lock.contains("reason = \"other-branch\"\nbranch = \"feature\""), "{lock}");
+    assert!(p.dir.join(Repo::lib_dir("acme", "br", &f)).join("src/B.sol").is_file());
+    let check = p.spm(&["check"]).ok();
+    assert!(check.contains("unreleased commit, only on branch `feature` (direct dependency `br`, allowed in spm.toml"), "{check}");
+
+    p.write("spm.toml", &p.read("spm.toml").replace("allow_unreleased = true\n", ""));
+    let out = p.spm(&["update"]).err();
+    assert!(out.contains("not on the default branch or a tag") && out.contains("--allow-unreleased"), "{out}");
 }
 
 #[test]

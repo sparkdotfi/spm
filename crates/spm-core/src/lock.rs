@@ -47,7 +47,8 @@ pub struct LockedPackage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved: Vec<Unresolved>,
     /// Set when the commit is not reachable from a tag or the default branch of its repository and
-    /// was accepted anyway (`--allow-unreleased-transitive`, transitive dependencies only).
+    /// was accepted anyway: always for dependencies of dependencies, and for direct dependencies whose
+    /// request sets `allow_unreleased`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreleased: Option<Unreleased>,
     /// Symlinks in the package (files or folders). Symlinks are never installed; they are listed so

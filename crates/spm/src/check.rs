@@ -29,7 +29,11 @@ pub fn check(_store: &Store, root: &Path, deep: bool) -> Result<CheckReport> {
 
     for p in &lock.packages {
         if let Some(u) = &p.unreleased {
-            r.warnings.push(format!("{} is pinned to an unreleased commit, {u} (a dependency of a dependency; recorded in spm.lock)", p.id));
+            let why = match lock.direct.iter().find(|(_, d)| d.package == p.id) {
+                Some((k, _)) => format!("direct dependency `{k}`, allowed in spm.toml"),
+                None => "a dependency of a dependency".into(),
+            };
+            r.warnings.push(format!("{} is pinned to an unreleased commit, {u} ({why}; recorded in spm.lock)", p.id));
         }
     }
 

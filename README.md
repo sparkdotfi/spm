@@ -228,6 +228,7 @@ cargo build --release
 spm add foundry-rs/forge-std                          # tip of the default branch, locked to its commit
 spm add OpenZeppelin/openzeppelin-contracts --tag v5.0.2 --name oz
 spm add some-org/some-repo --commit <full 40-char sha>
+spm add some-org/some-repo --commit <sha> --allow-unreleased  # a commit not on the default branch or a tag
 spm add npm:@openzeppelin/contracts --version ^5.0.0  # highest match, locked to an exact version
 spm remove oz
 spm update                                            # re-resolve every direct dependency's request
@@ -238,6 +239,13 @@ spm why forge-std                                     # every chain from a direc
 spm check [--deep]                                    # the project rules; --deep re-hashes every package
 spm gc [--keep ../other-project]                      # free the store of what no listed project uses
 ```
+
+A direct dependency's commit must be on its repository's default branch or a tag. On GitHub, any
+commit from a fork is also served under the original repository's name, so this check is what
+stops a fork's commit posing as the real package. `--allow-unreleased` lifts the rule for one
+dependency, for example a fix that hasn't been merged yet. It is saved as `allow_unreleased = true`
+in `spm.toml`, the commit is recorded in `spm.lock` as unreleased, and `add` and `spm check` warn
+about it. Remove the line from `spm.toml` and the next `spm update` rejects the commit again.
 
 Every command takes `-q` (warnings only), `-v` or `-vv` (more detail), and `--root <dir>`.
 

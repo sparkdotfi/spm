@@ -45,6 +45,10 @@ pub struct DepSpec {
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Accept a commit that is not on the default branch or a tag (GitHub only). It is recorded in
+    /// `spm.lock` as unreleased and warned about, like an unreleased dependency of a dependency.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unreleased: bool,
 }
 
 impl DepSpec {
@@ -57,10 +61,16 @@ impl DepSpec {
                 if self.tag.is_some() && self.commit.is_some() {
                     bail!("dependency `{key}`: give at most one of tag, commit");
                 }
+                if self.allow_unreleased && self.commit.is_none() {
+                    bail!("dependency `{key}`: `allow_unreleased` needs a `commit` (tags and the default branch are released)");
+                }
             }
             (None, Some(_)) => {
                 if self.tag.is_some() || self.commit.is_some() {
                     bail!("dependency `{key}`: npm dependencies take `version` only");
+                }
+                if self.allow_unreleased {
+                    bail!("dependency `{key}`: `allow_unreleased` is for GitHub dependencies");
                 }
             }
             _ => bail!("dependency `{key}`: needs exactly one of `github` or `npm`"),
@@ -80,7 +90,8 @@ impl DepSpec {
         } else {
             " latest".to_string()
         };
-        format!("{}{r}", src.unwrap_or_default())
+        let allow = if self.allow_unreleased { " allow-unreleased" } else { "" };
+        format!("{}{r}{allow}", src.unwrap_or_default())
     }
 }
 

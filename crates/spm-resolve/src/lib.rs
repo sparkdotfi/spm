@@ -50,6 +50,8 @@ pub struct Resolver<'a> {
     forge: forge::Forge,
     npm: npm::Npm,
     direct: BTreeSet<PackageId>,
+    /// Direct dependencies whose request sets `allow_unreleased`.
+    allow_unreleased: BTreeSet<PackageId>,
     /// The name each GitHub commit was first claimed under (see [`Resolver::claim`]).
     claims: Claims,
     /// Per-package file resolutions (loaded from / saved to the store).
@@ -65,6 +67,7 @@ impl<'a> Resolver<'a> {
             forge: forge::Forge::new(store.root.join("forge-home")),
             npm: npm::Npm::default(),
             direct: BTreeSet::new(),
+            allow_unreleased: BTreeSet::new(),
             claims: Claims::default(),
             cache: BTreeMap::new(),
             dirty: BTreeSet::new(),
@@ -256,6 +259,7 @@ impl<'a> Resolver<'a> {
         let mut lock = Lockfile::new();
         lock.direct = self.resolve_direct(manifest, previous, update)?;
         self.direct = lock.direct.values().map(|d| d.package.clone()).collect();
+        self.allow_unreleased = lock.direct.values().filter(|d| d.requested.allow_unreleased).map(|d| d.package.clone()).collect();
         let reached = self.walk_files(previous)?;
         let to_check: Vec<PackageId> =
             reached.keys().filter(|id| id.is_github() && previous.and_then(|p| p.get(id)).is_none()).cloned().collect();
@@ -357,24 +361,35 @@ impl<'a> Resolver<'a> {
     fn assemble(&mut self, id: PackageId, a: Acc, previous: Option<&Lockfile>, reach: Option<Result<Reachability>>) -> Result<LockedPackage> {
         let deps: Vec<PackageId> = a.deps.into_iter().collect();
         let prev = previous.and_then(|p| p.get(&id));
+        let direct = self.direct.contains(&id);
+        let allowed = self.allow_unreleased.contains(&id);
+        // A direct dependency recorded as unreleased whose request no longer allows it.
+        if let Some(u) = prev.and_then(|p| p.unreleased.as_ref())
+            && direct
+            && !allowed
+        {
+            anyhow::bail!("{id}: commit is {u}, not on the default branch or a tag; pin a released commit, or pass --allow-unreleased to `spm add`");
+        }
         if let Some(prev) = prev
             && prev.imports == a.imports
             && prev.deps == deps
         {
             return Ok(prev.clone());
         }
-        // Direct dependencies must be released commits; a dependency of a dependency that isn't is
-        // accepted with a warning and recorded, since the user can't fix it short of forking it.
+        // Direct dependencies must be released commits unless their request allows otherwise; a
+        // dependency of a dependency that isn't is accepted with a warning and recorded, since the
+        // user can't fix it short of forking it.
         let mut unreleased = prev.and_then(|p| p.unreleased.clone());
         if unreleased.is_none()
             && let Some(r) = reach
         {
             let r = r.with_context(|| format!("checking {id} against the commit rule"))?;
             if !r.released() {
-                if self.direct.contains(&id) {
-                    anyhow::bail!("{}", r.explain(&id));
+                if direct && !allowed {
+                    anyhow::bail!("{}, or pass --allow-unreleased to `spm add`", r.explain(&id));
                 }
-                tracing::warn!("    warning: {} (a dependency of a dependency: accepted and recorded in spm.lock)", r.explain(&id));
+                let why = if direct { "allowed by `allow_unreleased` in spm.toml" } else { "a dependency of a dependency" };
+                tracing::warn!("    warning: {} ({why}: accepted and recorded in spm.lock)", r.explain(&id));
                 unreleased = r.unreleased();
             }
         }

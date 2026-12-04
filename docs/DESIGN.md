@@ -56,7 +56,7 @@ Whatever a request resolves to is frozen in the lockfile. `install` never resolv
 
 GitHub serves any commit in a repo's **fork network** under the parent repo's URL. Without a check, `github/OpenZeppelin/openzeppelin-contracts/<sha>` could be an attacker's fork commit.
 
-- **Direct dependencies:** the commit must be reachable from a tag or from the default branch of the named repo. This also enforces "no depending on unmerged work".
+- **Direct dependencies:** the commit must be reachable from a tag or from the default branch of the named repo. This also enforces "no depending on unmerged work". The exception is explicit, per dependency: `spm add … --commit <sha> --allow-unreleased` saves `allow_unreleased = true` in `spm.toml`. The commit is then accepted like an unreleased dependency of a dependency: warned about, recorded (`unreleased`), and reported by `spm check`. If the line is removed, the next re-lock rejects the commit.
 - **Dependencies of dependencies:** a commit on no tag or default branch is **accepted with a warning**, recorded in the lockfile (`unreleased`), and reported by `spm check`. The user can't fix someone else's pin short of forking, and the tool should curb behaviour without making existing packages unusable. A real case: `spark-gov-relay` pins `xchain-helpers` at a deleted-branch commit (findings F14). Through git alone, a deleted-branch commit is indistinguishable from a fork-network commit.
 - A commit that is only reachable through the fork network is always rejected.
 
@@ -222,7 +222,7 @@ The hash is always computed over the **extracted tree**, never over the archive 
 
 | Command | Purpose |
 |---|---|
-| `spm add <source> [--tag|--commit|--version]` | resolve, lock and install a direct dependency (`release` was removed: checking that a GitHub Release exists needs the GitHub API, and silently treating it as a tag was misleading) |
+| `spm add <source> [--tag|--commit [--allow-unreleased]|--version]` | resolve, lock and install a direct dependency (`release` was removed: checking that a GitHub Release exists needs the GitHub API, and silently treating it as a tag was misleading) |
 | `spm remove <name>` | drop a direct dependency, then prune whatever is no longer needed |
 | `spm update [name]` | re-resolve direct dependencies to their requested refs (or the new default-branch tip), and **point the project's imports at the new versions**: same path, new folder, same import style. Files that no longer exist in the new version are reported and left alone. `remove` reports imports into the removed package. |
 | `spm install` | rebuild `lib/` from the lockfile; never resolves |

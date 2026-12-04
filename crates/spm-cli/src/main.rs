@@ -39,6 +39,10 @@ enum Cmd {
         /// npm version or range.
         #[arg(long)]
         version: Option<String>,
+        /// Accept a commit that is not on the default branch or a tag (GitHub only). Saved in
+        /// spm.toml; the commit is recorded in spm.lock as unreleased and warned about.
+        #[arg(long, requires = "commit")]
+        allow_unreleased: bool,
     },
     /// Remove a direct dependency.
     Remove { name: String },
@@ -121,10 +125,11 @@ fn run() -> Result<()> {
     .canonicalize()?;
     let store = Store::open()?;
     match cli.cmd {
-        Cmd::Add { source, name, tag, commit, version } => {
+        Cmd::Add { source, name, tag, commit, version, allow_unreleased } => {
             let (key, mut spec) = parse_source(&source)?;
             spec.tag = tag;
             spec.commit = commit;
+            spec.allow_unreleased = allow_unreleased;
             if version.is_some() {
                 spec.version = version;
             }
